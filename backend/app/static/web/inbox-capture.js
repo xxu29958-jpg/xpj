@@ -38,17 +38,28 @@
   let stopped = false;
   let attempted = false;
   let closedTask = false;
+  function submitLabel(readyCount, acceptedCount, preparing) {
+    if (sending) return "正在上传…";
+    if (preparing) return "正在保留原图…";
+    if (readyCount > 0) return (attempted ? "继续上传 " : "上传 ") + readyCount + " 张小票";
+    if (!acceptedCount) return "上传小票";
+    return acceptedCount === 1 ? "立即核对这张小票" : "立即核对本批小票";
+  }
+  function isReadyToUpload(item) {
+    const st = item.controller && item.controller.state();
+    return !item.result && Boolean(st && st.ready && !st.onlineOnly);
+  }
   function update() {
     const accepted = items.filter(item => item.result).length;
     selection.hidden = items.length === 0;
     task.querySelector("[data-capture-count]").textContent = items.length + " 张";
-    const ready = items.filter(item => !item.result && item.controller?.state().ready && !item.controller.state().onlineOnly);
-    const preparing = !sending && items.some(item => item.controller?.state().busy);
-    const onlineOnly = items.some(item => item.controller?.state().onlineOnly);
-    submit.hidden = onlineOnly && !ready.length && !accepted;
-    submit.disabled = closedTask || sending || preparing || (!ready.length && !accepted);
-    submit.textContent = sending ? "正在上传…" : preparing ? "正在保留原图…" : ready.length ? (attempted ? "继续上传 " : "上传 ") + ready.length + " 张小票" :
-      accepted ? (accepted === 1 ? "立即核对这张小票" : "立即核对本批小票") : "上传小票";
+    const readyCount = items.filter(isReadyToUpload).length;
+    const preparing = !sending && items.some(item => Boolean(item.controller && item.controller.state().busy));
+    const onlineOnly = items.some(item => Boolean(item.controller && item.controller.state().onlineOnly));
+    const actionable = readyCount > 0 || accepted > 0;
+    submit.hidden = onlineOnly && !actionable;
+    submit.disabled = closedTask || sending || preparing || !actionable;
+    submit.textContent = submitLabel(readyCount, accepted, preparing);
     picker.disabled = closedTask || sending;
     if (onlineOnly) status.textContent = "浏览器不能保留这些原图。请逐张在线上传，离开会失去尚未上传的选择。";
     form.querySelector(".file-picker").hidden = attempted;

@@ -45,7 +45,9 @@ from app.routes._web_manual_continue import (
     carried_manual_query_values,
     manual_continue_error_json,
     manual_continue_success_response,
+    post_create_return_fields,
     recurring_commitment_values,
+    submitted_manual_values,
     wants_inline_manual_continue,
 )
 from app.routes.web_common import (
@@ -345,6 +347,59 @@ def _manual_expense_failure(exc: AppError | ValidationError | InvalidOperation) 
     return exc.message, status, result
 
 
+def _manual_create_error_response(
+    request: Request,
+    db: Session,
+    exc: Exception,
+    *,
+    selected_id: str,
+    values: dict[str, str],
+    client_ref: str,
+    ledger_id: str,
+    expected_device_public_id: str,
+    after_save: str,
+    return_context: ExpenseReturnContext,
+) -> Response:
+    message, status_code, draft_result = _manual_expense_failure(exc)
+    review_id = (
+        (exc.details or {}).get("expense_id")
+        if isinstance(exc, AppError) and exc.error == "manual_create_original_requires_review"
+        else None
+    )
+    if wants_inline_manual_continue(request, after_save):
+        review_href = (
+            flow_href(
+                f"/web/expenses/{review_id}/edit",
+                ledger_id=selected_id,
+                **replace(return_context, return_payment_expense_id=str(review_id)).as_kwargs(),
+            )
+            if type(review_id) is int and review_id > 0
+            else None
+        )
+        return manual_continue_error_json(
+            message=message, status_code=status_code, draft_result=draft_result, review_href=review_href
+        )
+    return templates.TemplateResponse(
+        request=request,
+        name="expense_new.html",
+        context=_manual_expense_context(
+            request,
+            db,
+            options=_list_ledger_options(db),
+            selected_id=selected_id,
+            values=values,
+            client_ref=client_ref,
+            error=message,
+            form_ledger_id=ledger_id,
+            form_device_public_id=expected_device_public_id,
+            draft_result=draft_result,
+            review_expense_id=review_id,
+            return_context=return_context,
+        ),
+        status_code=status_code,
+    )
+
+
 @router.post("/new", include_in_schema=False)
 def web_manual_expense_create(
     request: Request,
@@ -368,116 +423,37 @@ def web_manual_expense_create(
     db: Session = Depends(get_db),
 ) -> Response:
     options = _list_ledger_options(db)
-    selected_id = _resolve_selected_ledger_id(
-        db,
-        ledger_id or None,
-        options,
-        request=request,
-    )
+    selected_id = _resolve_selected_ledger_id(db, ledger_id or None, options, request=request)
     auth = _session_writer_auth(request, selected_id)
-    values = {
-        "amount_major": amount_major,
-        "currency_code": currency_code,
-        "home_currency_code": home_currency_code,
-        "merchant": merchant,
-        "category": category,
-        "spent_at": spent_at,
-        "note": note,
-        "funding_json": funding_json,
-    }
-    if time_fields is not None:
-        values.update(time_fields)
-    if category_choice:
-        values["category_choice"] = category_choice
-    if not currency_code.strip():
-        values["currency_unspecified"] = "1"
+    values = submitted_manual_values(
+        amount_major=amount_major, currency_code=currency_code, home_currency_code=home_currency_code,
+        merchant=merchant, category=category, category_choice=category_choice, spent_at=spent_at,
+        note=note, funding_json=funding_json, time_fields=time_fields,
+    )
     try:
-        _require_manual_form_binding(
-            auth,
-            ledger_id=ledger_id,
-            expected_device_public_id=expected_device_public_id,
-        )
+        _require_manual_form_binding(auth, ledger_id=ledger_id, expected_device_public_id=expected_device_public_id)
         _require_selected_ledger_write(options, selected_id)
         payload = _manual_expense_payload(
-            amount_major=amount_major,
-            currency_code=currency_code,
-            merchant=merchant,
-            category=category,
-            note=note,
-            spent_at=spent_at,
-            client_ref=client_ref,
-            home_currency=home_currency_code,
-            time_fields=time_fields,
-            category_choice=category_choice,
+            amount_major=amount_major, currency_code=currency_code, merchant=merchant,
+            category=category, note=note, spent_at=spent_at, client_ref=client_ref,
+            home_currency=home_currency_code, time_fields=time_fields, category_choice=category_choice,
         )
-        payload.funding = parse_funding(db, ledger_id=auth.ledger_id, actor_account_id=auth.account_id,
-            raw=funding_json, currency_code=currency_code)
+        payload.funding = parse_funding(
+            db, ledger_id=auth.ledger_id, actor_account_id=auth.account_id, raw=funding_json, currency_code=currency_code
+        )
         created = create_manual_expense(db, payload, auth)
     except (AppError, ValidationError, InvalidOperation) as exc:
         db.rollback()
-        message, status_code, draft_result = _manual_expense_failure(exc)
-        review_id = (
-            (exc.details or {}).get("expense_id")
-            if isinstance(exc, AppError) and exc.error == "manual_create_original_requires_review" else None
+        return _manual_create_error_response(
+            request, db, exc, selected_id=selected_id, values=values, client_ref=client_ref,
+            ledger_id=ledger_id, expected_device_public_id=expected_device_public_id,
+            after_save=after_save, return_context=return_context,
         )
-        if wants_inline_manual_continue(request, after_save):
-            review_href = (
-                flow_href(
-                    f"/web/expenses/{review_id}/edit",
-                    ledger_id=selected_id,
-                    **replace(return_context, return_payment_expense_id=str(review_id)).as_kwargs(),
-                )
-                if type(review_id) is int and review_id > 0
-                else None
-            )
-            return manual_continue_error_json(
-                message=message,
-                status_code=status_code,
-                draft_result=draft_result,
-                review_href=review_href,
-            )
-        return templates.TemplateResponse(
-            request=request,
-            name="expense_new.html",
-            context=_manual_expense_context(
-                request,
-                db,
-                options=_list_ledger_options(db),
-                selected_id=selected_id,
-                values=values,
-                client_ref=client_ref,
-                error=message,
-                form_ledger_id=ledger_id,
-                form_device_public_id=expected_device_public_id,
-                draft_result=draft_result,
-                review_expense_id=review_id,
-                return_context=return_context,
-            ),
-            status_code=status_code,
-        )
-    return_fields = edit_context_params(**return_context.as_kwargs())
-    if return_fields.get("return_to") == "recurring_occurrence":
-        return_fields = edit_context_params(
-            **replace(return_context, return_payment_expense_id=str(created.id)).as_kwargs()
-        )
-    if not return_fields:
-        return_fields = {"return_to": "pending" if created.status == "pending" else "confirmed"}
+    return_fields = post_create_return_fields(return_context, created)
     if after_save == "continue":
         return manual_continue_success_response(
-            request,
-            db,
-            auth=auth,
-            selected_id=selected_id,
-            created=created,
-            client_ref=client_ref,
-            currency_code=currency_code,
-            merchant=merchant,
-            category=category,
-            category_choice=category_choice,
-            return_fields=return_fields,
+            request, db, auth=auth, selected_id=selected_id, created=created, client_ref=client_ref,
+            currency_code=currency_code, merchant=merchant, category=category,
+            category_choice=category_choice, return_fields=return_fields,
         )
-    return _web_redirect(
-        f"/web/expenses/{created.id}/edit",
-        selected_id,
-        **return_fields,
-    )
+    return _web_redirect(f"/web/expenses/{created.id}/edit", selected_id, **return_fields)

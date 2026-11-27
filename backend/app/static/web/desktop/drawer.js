@@ -507,6 +507,34 @@
       prefetchFollowing(following);
     }
 
+    function wireManualNextButton(following) {
+      const button = drawer.querySelector("[data-confirmation-next]");
+      if (!following || !button) return;
+      button.hidden = false; button.onclick = () => openRow(following);
+      const note = drawer.querySelector("[data-confirmation-next-note]");
+      note.hidden = false; note.textContent = "这张已入账，接着核对下一张。";
+      drawer.querySelector("[data-confirmation-finish]").classList.replace("product-button--primary", "product-button--quiet");
+    }
+
+    function renderAcceptedFallback(values, nextHref) {
+      releaseCurrent(); clearTaskAnchor();
+      const panel = document.createElement("section"), title = document.createElement("h2"), notice = document.createElement("p"), link = document.createElement("a"), back = document.createElement("button");
+      panel.className = "product-panel product-panel--padded";
+      title.textContent = {keep: "这次非重复决定已保存", save: "这次草稿已保存"}[values.command_action] || "这次确认已入账";
+      notice.textContent = "展示结果暂时未能读取。可重新打开结果，无需再次提交。";
+      link.href = nextHref; link.textContent = "重新打开结果"; link.className = "product-button product-button--primary";
+      back.type = "button"; back.textContent = "返回收件箱"; back.className = "product-button product-button--quiet"; back.onclick = close;
+      panel.append(title, notice, link, back); drawer.replaceChildren(panel); focusDrawer();
+    }
+
+    async function tryAdvanceFollowing(generation, following, followingPromise, html, nextHref) {
+      const preloadedNext = await followingPromise;
+      if (preloadedNext === null) return false;
+      prefetchedFragments.set(following.getAttribute("data-fragment-url"), Promise.resolve(preloadedNext));
+      await advanceWithVerifiedReceipt(generation, following, html, nextHref);
+      return true;
+    }
+
     async function showAccepted({next, values}) {
       prefetchedFragments.clear();
       if (values.command_action === "reject") {
@@ -515,11 +543,10 @@
       const generation = opening;
       const confirmation = !["save", "keep"].includes(values.command_action);
       const following = confirmation ? removeCurrentRow() : null;
+      const nextUrl = following && following.getAttribute("data-fragment-url");
+      const followingPromise = nextUrl ? takeFragmentHtml(nextUrl).catch(() => null) : Promise.resolve(null);
       const url = new URL(next); url.searchParams.set("fragment", "1");
       try {
-        const followingPromise = following?.getAttribute("data-fragment-url")
-          ? takeFragmentHtml(following.getAttribute("data-fragment-url")).catch(() => null)
-          : Promise.resolve(null);
         const response = await fetch(url, {credentials: "same-origin", headers: {Accept: "text/html"}});
         if (!response.ok) throw Error("accepted_view_unavailable");
         const html = await response.text();
@@ -527,39 +554,15 @@
         if (!confirmation && !new DOMParser().parseFromString(html, "text/html").querySelector("[data-drawer-form]")) {
           window.location.assign(next.href); return;
         }
-        if (confirmation && following) {
-          const preloadedNext = await followingPromise;
-          if (preloadedNext !== null) {
-            prefetchedFragments.set(following.getAttribute("data-fragment-url"), Promise.resolve(preloadedNext));
-            await advanceWithVerifiedReceipt(generation, following, html, next.href);
-            return;
-          }
-        }
+        if (following && await tryAdvanceFollowing(generation, following, followingPromise, html, next.href)) return;
         await releaseCurrent();
         if (generation !== opening) return;
         clearTaskAnchor();
         drawer.innerHTML = html; bindFragment(); resyncRowConsumers(); focusDrawer();
-        if (!confirmation) {
-          announceSavedFeedback(values);
-          await refreshReviewRow(generation, values.command_action);
-          return;
-        }
-        const button = drawer.querySelector("[data-confirmation-next]");
-        if (!following || !button) return;
-        button.hidden = false; button.onclick = () => openRow(following);
-        const note = drawer.querySelector("[data-confirmation-next-note]");
-        note.hidden = false; note.textContent = "这张已入账，接着核对下一张。";
-        drawer.querySelector("[data-confirmation-finish]").classList.replace("product-button--primary", "product-button--quiet");
+        if (!confirmation) { announceSavedFeedback(values); await refreshReviewRow(generation, values.command_action); return; }
+        wireManualNextButton(following);
       } catch (_) {
-        if (generation !== opening) return;
-        releaseCurrent(); clearTaskAnchor();
-        const panel = document.createElement("section"), title = document.createElement("h2"), notice = document.createElement("p"), link = document.createElement("a"), back = document.createElement("button");
-        panel.className = "product-panel product-panel--padded";
-        title.textContent = {keep: "这次非重复决定已保存", save: "这次草稿已保存"}[values.command_action] || "这次确认已入账";
-        notice.textContent = "展示结果暂时未能读取。可重新打开结果，无需再次提交。";
-        link.href = next.href; link.textContent = "重新打开结果"; link.className = "product-button product-button--primary";
-        back.type = "button"; back.textContent = "返回收件箱"; back.className = "product-button product-button--quiet"; back.onclick = close;
-        panel.append(title, notice, link, back); drawer.replaceChildren(panel); focusDrawer();
+        if (generation === opening) renderAcceptedFallback(values, next.href);
       }
     }
 

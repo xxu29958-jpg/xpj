@@ -112,6 +112,26 @@ def has_proven_no_diff_ocr_version_chain(
     return all(version in no_diff_steps for version in range(from_row_version, to_row_version))
 
 
+def resolve_submitted_row_version(
+    db: Session,
+    expense: Expense,
+    form_values: dict[str, str] | None,
+    *,
+    conflict: bool,
+) -> int | str:
+    if not form_values or conflict or not form_values.get("expected_row_version"):
+        return expense.row_version
+    raw_expected = form_values["expected_row_version"]
+    if raw_expected.isdigit() and has_proven_no_diff_ocr_version_chain(
+        db,
+        expense,
+        from_row_version=int(raw_expected),
+        to_row_version=expense.row_version,
+    ):
+        return expense.row_version
+    return raw_expected
+
+
 def has_proven_ocr_only_version_chain(
     db: Session,
     expense: Expense,

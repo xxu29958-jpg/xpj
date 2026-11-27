@@ -255,33 +255,38 @@
     return nativeRef;
   }
 
+  function extractMatchingAck(doc, expectedRef) {
+    const ackNode = doc.querySelector("[data-manual-draft-ack]");
+    if (!ackNode) return null;
+    const ack = JSON.parse(ackNode.getAttribute("data-manual-draft-ack") || "null");
+    if (!ack || ack.clientRef !== expectedRef || !drafts.matches(ack.scope, scope)) return null;
+    return ack;
+  }
+
+  function resetToNextDraft(nextValues, nextRef) {
+    showValues(nextValues);
+    retained = false;
+    const baseUrl = new URL(window.location.href);
+    baseUrl.hash = "";
+    window.history.replaceState(null, "", baseUrl);
+    activate(nextRef || freshClientRef(), false);
+  }
+
   async function reconcileSubmittedDraft(record, turn) {
-    if (typeof window.fetch !== "function" || typeof window.DOMParser !== "function") return;
-    if (!record || record.phase !== "submitted" || record.values.original_file) return;
+    if (typeof window.fetch !== "function" || !record || record.phase !== "submitted" || record.values.original_file) return;
     try {
-      const response = await window.fetch(resultLookupHref(record), {
-        credentials: "same-origin",
-        headers: {Accept: "text/html"},
-      });
+      const response = await window.fetch(resultLookupHref(record), {credentials: "same-origin", headers: {Accept: "text/html"}});
       if (!response.ok || turn !== epoch) return;
       const doc = new window.DOMParser().parseFromString(await response.text(), "text/html");
-      const ackNode = doc.querySelector("[data-manual-draft-ack]");
-      if (!ackNode) return;
-      const ack = JSON.parse(ackNode.getAttribute("data-manual-draft-ack") || "null");
-      if (!ack || ack.clientRef !== record.clientRef || !drafts.matches(ack.scope, scope)) return;
-      if (!drafts.acknowledge(ack)) return;
-      const detailHref = doc.querySelector(".inbox-state-row[href*='/web/expenses/']")?.getAttribute("href") || "";
-      const amountLabel = doc.querySelector(".money-value")?.textContent.trim() || record.values.amount_major;
+      const ack = extractMatchingAck(doc, record.clientRef);
+      if (!ack || !drafts.acknowledge(ack)) return;
+      const detailNode = doc.querySelector(".inbox-state-row[href*='/web/expenses/']");
+      const detailHref = detailNode ? (detailNode.getAttribute("href") || "") : "";
+      const moneyNode = doc.querySelector(".money-value");
+      const amountLabel = (moneyNode && moneyNode.textContent.trim()) || record.values.amount_major;
       renderShelf();
       showSavedBanner("已自动找回上一笔保存结果 · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "), detailHref);
-      const cleanValues = {...nativeValues, amount_major: "", note: "", original_file: ""};
-      showValues(cleanValues);
-      retained = false;
-      const nextRef = freshClientRef();
-      const baseUrl = new URL(window.location.href);
-      baseUrl.hash = "";
-      window.history.replaceState(null, "", baseUrl);
-      activate(nextRef, false);
+      resetToNextDraft({...nativeValues, amount_major: "", note: "", original_file: ""}, null);
     } catch (_) { /* Read-only reconciliation is opportunistic; keep immutable submitted state on failure. */ }
   }
 
@@ -349,6 +354,49 @@
     }
   }
 
+  function restoreCompatibleDraft(ref, record, turn) {
+    phase = record ? record.phase : "editing";
+    if (phase === "blocked" && !nativeResult) phase = "submitted";
+    if (ref === nativeRef && nativeResult === "rejected") {
+      const rejectedValues = {...nativeValues, original_file: record ? record.values.original_file : ""};
+      showValues(rejectedValues);
+      drafts.save(scope, ref, "editing", rejectedValues, "rejected");
+      retained = true;
+      phase = "editing";
+    } else if (record) {
+      showValues(record.values);
+    }
+    if (ref === nativeRef && nativeResult === "blocked") {
+      phase = "blocked";
+      if (record) drafts.save(scope, ref, phase, record.values);
+    }
+    showPhase(record);
+    showOriginal();
+    if (phase === "submitted" && record) void reconcileSubmittedDraft(record, turn);
+  }
+
+  function applyAcquiredDraft(ref, mustExist, turn) {
+    held = true;
+    currentRef = ref;
+    refInput.value = ref;
+    const record = drafts.read(ref);
+    retained = !!record;
+    if (!record && mustExist) {
+      blocked("这份草稿已收起或已被移除。请先核对流水；需要时另记一笔。");
+    } else if (record && !drafts.matches(record.scope, scope)) {
+      if (drafts.matches(record.scope, scope, false)) {
+        showValues(record.values);
+        blocked("浏览器身份已更新。这是旧身份的草稿，仅供核对，不会换成新身份重提。");
+      } else {
+        blocked("这份草稿属于其他账号、账本或数据版本，不能在这里继续。");
+      }
+    } else {
+      restoreCompatibleDraft(ref, record, turn);
+    }
+    nativeResult = "";
+    return new Promise(resolve => { release = resolve; });
+  }
+
   function activate(ref, mustExist) {
     const turn = ++epoch;
     if (lockWaiter) { lockWaiter.abort(); lockWaiter = null; }
@@ -372,42 +420,7 @@
         waitForLockRelease(ref, mustExist, turn);
         return;
       }
-      held = true;
-      currentRef = ref;
-      refInput.value = ref;
-      const record = drafts.read(ref);
-      retained = !!record;
-      if (!record && mustExist) {
-        blocked("这份草稿已收起或已被移除。请先核对流水；需要时另记一笔。");
-      } else if (record && !drafts.matches(record.scope, scope)) {
-        if (drafts.matches(record.scope, scope, false)) {
-          showValues(record.values);
-          blocked("浏览器身份已更新。这是旧身份的草稿，仅供核对，不会换成新身份重提。");
-        } else {
-          blocked("这份草稿属于其他账号、账本或数据版本，不能在这里继续。");
-        }
-      } else {
-        phase = record ? record.phase : "editing";
-        if (phase === "blocked" && !nativeResult) phase = "submitted";
-        if (ref === nativeRef && nativeResult === "rejected") {
-          const rejectedValues = {...nativeValues, original_file: record?.values.original_file};
-          showValues(rejectedValues);
-          drafts.save(scope, ref, "editing", rejectedValues, "rejected");
-          retained = true;
-          phase = "editing";
-        } else if (record) {
-          showValues(record.values);
-        }
-        if (ref === nativeRef && nativeResult === "blocked") {
-          phase = "blocked";
-          if (record) drafts.save(scope, ref, phase, record.values);
-        }
-        showPhase(record);
-        showOriginal();
-        if (phase === "submitted" && record) void reconcileSubmittedDraft(record, turn);
-      }
-      nativeResult = "";
-      return new Promise(resolve => { release = resolve; });
+      return applyAcquiredDraft(ref, mustExist, turn);
     }).catch(function () {
       if (turn !== epoch) return;
       held = false;
@@ -454,6 +467,54 @@
     container.hidden = recentItems.length === 0;
   }
 
+  function handleContinueErrorResponse(payload, submittedSnapshot) {
+    posting = false;
+    if (payload.draft_result === "rejected") {
+      drafts.save(scope, currentRef, "editing", submittedSnapshot, "rejected");
+      phase = "editing";
+      showValues(submittedSnapshot);
+      showPhase(drafts.read(currentRef));
+      showInlineError(payload.error || "请检查输入后重试。");
+      return;
+    }
+    showInlineError(payload.error || "");
+    blocked(payload.error || "这份草稿暂不能提交，输入仍在。");
+  }
+
+  function buildContinuedDraftValues(submittedSnapshot, payload) {
+    const oneOff = submittedSnapshot.category_choice === "one_off";
+    const nextValues = {
+      ...submittedSnapshot,
+      amount_major: "",
+      note: "",
+      original_file: "",
+      category: oneOff ? "其他" : (submittedSnapshot.category || "其他"),
+      category_choice: oneOff ? "" : (submittedSnapshot.category_choice || ""),
+      spent_at: payload.spent_at || submittedSnapshot.spent_at,
+      funding_json: carriedFundingJson(submittedSnapshot.funding_json, payload.funding_accounts, submittedSnapshot.currency_code),
+    };
+    if (nextValues.user_local_date !== undefined && payload.user_local_date) nextValues.user_local_date = payload.user_local_date;
+    if (nextValues.accounting_date !== undefined) nextValues.accounting_date = "";
+    return nextValues;
+  }
+
+  function applyContinueSuccess(payload, submittedSnapshot) {
+    const fundingEditor = form.querySelector("[data-funding-editor]");
+    if (fundingEditor && Array.isArray(payload.funding_accounts)) {
+      fundingEditor.dataset.accounts = JSON.stringify(payload.funding_accounts);
+      form.dispatchEvent(new CustomEvent("ticketbox:funding-accounts-updated"));
+    }
+    updateRecentMerchantChips(payload.recent_merchants);
+    drafts.acknowledge(payload.ack);
+    renderShelf();
+    showSavedBanner("已记下 " + payload.saved_summary + "，继续记下一笔", payload.detail_href);
+    resetToNextDraft(buildContinuedDraftValues(submittedSnapshot, payload), payload.next_client_ref);
+    window.setTimeout(() => {
+      const amountField = form.elements.namedItem("amount_major");
+      if (amountField) amountField.focus();
+    }, 0);
+  }
+
   async function submitAndContinue() {
     const turn = epoch;
     const submittedSnapshot = values();
@@ -462,12 +523,9 @@
     posting = true;
     showInlineError("");
     readOnly(true);
-    controls.forEach(control => {
-      if (control.tagName === "SELECT") control.disabled = omitted.has(control.name);
-    });
+    controls.forEach(control => { if (control.tagName === "SELECT") control.disabled = omitted.has(control.name); });
     const body = new window.FormData(form);
     body.set("after_save", "continue");
-    readOnly(true);
     submit.disabled = true;
     notice("正在保存这笔支出…", "submitting");
     try {
@@ -479,58 +537,15 @@
       });
       const payload = await response.json();
       if (turn !== epoch) return;
-      if (!response.ok) {
-        posting = false;
-        if (payload.draft_result === "rejected") {
-          drafts.save(scope, currentRef, "editing", submittedSnapshot, "rejected");
-          phase = "editing";
-          showValues(submittedSnapshot);
-          showPhase(drafts.read(currentRef));
-          showInlineError(payload.error || "请检查输入后重试。");
-        } else {
-          showInlineError(payload.error || "");
-          blocked(payload.error || "这份草稿暂不能提交，输入仍在。");
-        }
-        return;
-      }
+      if (!response.ok) { handleContinueErrorResponse(payload, submittedSnapshot); return; }
       if (!payload.ack || payload.ack.clientRef !== currentRef || !drafts.matches(payload.ack.scope, scope)) {
         posting = false;
         showPhase(drafts.read(currentRef));
         return;
       }
-      const fundingEditor = form.querySelector("[data-funding-editor]");
-      if (fundingEditor && Array.isArray(payload.funding_accounts)) {
-        fundingEditor.dataset.accounts = JSON.stringify(payload.funding_accounts);
-        form.dispatchEvent(new CustomEvent("ticketbox:funding-accounts-updated"));
-      }
-      updateRecentMerchantChips(payload.recent_merchants);
-      drafts.acknowledge(payload.ack);
-      renderShelf();
-      const nextCategory = submittedSnapshot.category_choice === "one_off" ? "其他" : (submittedSnapshot.category || "其他");
-      const nextValues = {
-        ...submittedSnapshot,
-        amount_major: "",
-        note: "",
-        original_file: "",
-        category: nextCategory,
-        category_choice: submittedSnapshot.category_choice === "one_off" ? "" : (submittedSnapshot.category_choice || ""),
-        spent_at: payload.spent_at || submittedSnapshot.spent_at,
-        funding_json: carriedFundingJson(submittedSnapshot.funding_json, payload.funding_accounts, submittedSnapshot.currency_code),
-      };
-      if (nextValues.user_local_date !== undefined && payload.user_local_date) nextValues.user_local_date = payload.user_local_date;
-      if (nextValues.accounting_date !== undefined) nextValues.accounting_date = "";
-      showSavedBanner("已记下 " + payload.saved_summary + "，继续记下一笔", payload.detail_href);
-      showValues(nextValues);
-      retained = false;
-      const baseUrl = new URL(window.location.href);
-      baseUrl.hash = "";
-      window.history.replaceState(null, "", baseUrl);
-      activate(payload.next_client_ref || freshClientRef(), false);
-      window.setTimeout(() => { form.elements.namedItem("amount_major")?.focus(); }, 0);
+      applyContinueSuccess(payload, submittedSnapshot);
     } catch (_) {
-      if (turn !== epoch) return;
-      posting = false;
-      showPhase(drafts.read(currentRef));
+      if (turn === epoch) { posting = false; showPhase(drafts.read(currentRef)); }
     }
   }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -13,7 +14,11 @@ from starlette.responses import Response
 
 from app.errors import AppError
 from app.routes._web_accounting_time import time_form_values
-from app.routes._web_expense_return_context import ExpenseReturnContext, flow_href
+from app.routes._web_expense_return_context import (
+    ExpenseReturnContext,
+    edit_context_params,
+    flow_href,
+)
 from app.routes._web_funding import funding_options
 from app.routes.web_common import _web_redirect
 from app.services.currency_common import (
@@ -158,3 +163,46 @@ def carried_manual_query_values(request: Request) -> dict[str, str]:
     if raw_category:
         values["category"] = raw_category[:64]
     return values
+
+
+def submitted_manual_values(
+    *,
+    amount_major: str,
+    currency_code: str,
+    home_currency_code: str,
+    merchant: str,
+    category: str,
+    category_choice: str | None,
+    spent_at: str,
+    note: str,
+    funding_json: str,
+    time_fields: dict[str, str] | None,
+) -> dict[str, str]:
+    values = {
+        "amount_major": amount_major,
+        "currency_code": currency_code,
+        "home_currency_code": home_currency_code,
+        "merchant": merchant,
+        "category": category,
+        "spent_at": spent_at,
+        "note": note,
+        "funding_json": funding_json,
+    }
+    if time_fields is not None:
+        values.update(time_fields)
+    if category_choice:
+        values["category_choice"] = category_choice
+    if not currency_code.strip():
+        values["currency_unspecified"] = "1"
+    return values
+
+
+def post_create_return_fields(return_context: ExpenseReturnContext, created) -> dict[str, str]:
+    return_fields = edit_context_params(**return_context.as_kwargs())
+    if return_fields.get("return_to") == "recurring_occurrence":
+        return_fields = edit_context_params(
+            **replace(return_context, return_payment_expense_id=str(created.id)).as_kwargs()
+        )
+    if not return_fields:
+        return {"return_to": "pending" if created.status == "pending" else "confirmed"}
+    return return_fields

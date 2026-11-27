@@ -42,7 +42,7 @@ from app.routes.web_common import (
 )
 from app.services.category_service import list_ledger_category_options
 from app.services.expense_service import get_expense, list_pending
-from app.services.expense_service._ocr_facts import has_proven_no_diff_ocr_version_chain
+from app.services.expense_service._ocr_facts import resolve_submitted_row_version
 from app.services.ledger_calendar_service import calendar_revision
 from app.services.manual_expense_draft_presenter import manual_draft_ack
 from app.services.receipt_item_service import list_expense_items
@@ -275,26 +275,16 @@ def web_edit_context(
     ctx["time_form"] = time_form_projection(time_values) if time_values is not None else None
     ctx.update(_recognition_context(db, request, selected_id, expense))
     project_manual_fx_edit_views(expense_view, current_expense_view, form_values)
-    if form_values and not conflict and form_values.get("expected_row_version"):
-        raw_expected = form_values["expected_row_version"]
-        if (
-            raw_expected.isdigit()
-            and has_proven_no_diff_ocr_version_chain(
-                db,
-                expense,
-                from_row_version=int(raw_expected),
-                to_row_version=expense.row_version,
-            )
-        ):
-            expense_view["row_version"] = expense.row_version
-        else:
-            expense_view["row_version"] = raw_expected
+    expense_view["row_version"] = resolve_submitted_row_version(
+        db, expense, form_values, conflict=conflict
+    )
     ctx["expense"] = expense_view
     ctx.update(funding_form_context(db, request, selected_id, form_values))
     ctx["expense_review_row_version"] = expense.row_version
-    ctx["expense_review_basis_changed"] = str(expense_view["row_version"]) != str(expense.row_version)
+    basis_changed = str(expense_view["row_version"]) != str(expense.row_version)
+    ctx["expense_review_basis_changed"] = basis_changed
     ctx["expense_fx"] = expense_fx_view(db, expense=expense)
-    ctx["fx_revision_changed"] = str(expense_view["row_version"]) != str(expense.row_version)
+    ctx["fx_revision_changed"] = basis_changed
     ctx["manual_draft_ack"] = manual_draft_ack(db, getattr(request.state, "web_session_auth", None), expense)
     ctx["conflict_current"] = current_expense_view if conflict else None
     ctx.update(_review_submission_context(db, request, form_values))
@@ -304,33 +294,35 @@ def web_edit_context(
     ctx["splits_error"] = None
     ctx["field_errors"] = field_errors or {}
     ctx.update(edit_navigation_view(return_context, expense_id=expense_id, ledger_id=selected_id))
-    ctx["pending_review_position"] = None
-    if expense.status == "pending" and return_context.return_to == "pending" and not ctx["expense_review_inspection"]:
-        pending_views = [_expense_view(row, presentation_currency_code=ctx["home_currency_code"])
-                         for row in list_pending(db, selected_id)]
-        ctx["pending_review_position"] = review_queue_position(
-            pending_views, expense_id=expense_id, filter_key=return_context.return_filter,
-        )
+    ctx["pending_review_position"] = _pending_review_position(
+        db, expense=expense, selected_id=selected_id, home_currency_code=ctx["home_currency_code"],
+        return_context=return_context, inspection=bool(ctx["expense_review_inspection"]),
+    )
     record_currency = expense.home_currency_code or ctx["home_currency_code"]
     ctx["currency_input"] = _currency_input_view(record_currency)
     ctx["expense_currency_input"] = _currency_input_view(
         expense_view["original_currency_code"] or record_currency
     )
-    ctx["receipt_items"] = _web_item_rows(
-        db,
-        expense_id,
-        selected_id,
-        currency_code=record_currency,
-    )
-    ctx["split_rows"] = web_split_rows(
-        db,
-        expense_id,
-        selected_id,
-        currency_code=record_currency,
-    )
+    ctx["receipt_items"] = _web_item_rows(db, expense_id, selected_id, currency_code=record_currency)
+    ctx["split_rows"] = web_split_rows(db, expense_id, selected_id, currency_code=record_currency)
     ctx["split_members"] = web_split_members(db, selected_id)
     ctx["category_options"] = list_ledger_category_options(db, tenant_id=selected_id, selected=expense_view["category_input"])
     return ctx
+
+
+def _pending_review_position(
+    db: Session,
+    *,
+    expense,
+    selected_id: str,
+    home_currency_code: str,
+    return_context: ExpenseReturnContext,
+    inspection: bool,
+) -> dict | None:
+    if expense.status != "pending" or return_context.return_to != "pending" or inspection:
+        return None
+    pending_views = [_expense_view(row, presentation_currency_code=home_currency_code) for row in list_pending(db, selected_id)]
+    return review_queue_position(pending_views, expense_id=expense.id, filter_key=return_context.return_filter)
 
 
 def _recognition_context(db, request, ledger_id, expense) -> dict:
