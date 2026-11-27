@@ -3,6 +3,7 @@ package com.ticketbox.data.repository
 import com.squareup.moshi.JsonAdapter
 import com.ticketbox.data.local.PendingMutationStatus
 import com.ticketbox.data.local.PendingMutationType
+import com.ticketbox.domain.model.Expense
 import com.ticketbox.domain.model.ExpenseDraft
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -72,6 +73,20 @@ internal class ExpenseManualCreation(private val core: ExpenseRepositoryCore) {
             }
     }
 
+    suspend fun createLedgerEntry(draft: ExpenseDraft): Result<Expense> = core.errorHandler.safeCall {
+        require(draft.amountCents != null || draft.originalAmountMinor != null) { "请先填写金额。" }
+        val bound = core.ledgerRequestGuard.bind()
+        val ref = draft.clientRef?.takeIf(String::isNotBlank) ?: java.util.UUID.randomUUID().toString()
+        admission.withLock {
+            bound.requireStillActive()
+            val id = core.expenseDao.localRowIdForClientRef(bound.ledgerId, ref)
+            if (id == null) core.enqueueLocalCreate(bound, draft, ref)
+            else core.withActiveBindingCommit(bound) {
+                core.expenseDao.getConfirmed(bound.ledgerId).single { it.id == id && it.clientRef == ref }.toDomain()
+            }
+        }
+    }
+
     suspend fun create(
         draft: ExpenseDraft,
         binding: LogicalSessionBinding,
@@ -94,7 +109,7 @@ internal class ExpenseManualCreation(private val core: ExpenseRepositoryCore) {
         require(clientRef.isNotBlank())
         val bound = core.ledgerRequestGuard.bindExact(binding)
         val originAdapter = core.offlineMutations.recurringPaymentCreateAdapter
-        val rows = activeCreateRows()
+        val rows = core.activeCreateRows()
         if (origin != null) {
             if (origin.occurrenceRowVersion == null) {
                 return ManualExpenseCreateAdmission.Blocked(RecurringPaymentAdmissionBlock.MissingGeneration)
@@ -191,7 +206,7 @@ internal class ExpenseManualCreation(private val core: ExpenseRepositoryCore) {
         }
         val origin = RecurringPaymentOrigin(seriesPublicId, period, occurrenceRowVersion)
         val bound = core.ledgerRequestGuard.bindExact(binding)
-        val rows = activeCreateRows()
+        val rows = core.activeCreateRows()
         val originAdapter = core.offlineMutations.recurringPaymentCreateAdapter
         when (
             val state = classifyPeriodAdmission(
@@ -247,17 +262,12 @@ internal class ExpenseManualCreation(private val core: ExpenseRepositoryCore) {
         admission.withLock {
             val bound = core.ledgerRequestGuard.bindExact(binding)
             unattributedCreations(
-                activeCreateRows(),
+                core.activeCreateRows(),
                 binding,
                 core.offlineMutations.recurringPaymentCreateAdapter,
             ) { core.describeManualCreation(it) }.also { bound.requireStillActive() }
         }
     }
-
-    private suspend fun activeCreateRows(): List<OutboxRow> =
-        core.offlineMutations.outbox
-            .observeActiveByTypes(setOf(PendingMutationType.CreateExpense), includeCompleted = true)
-            .first()
 
     private suspend fun tryBindOrigin(row: OutboxRow, origin: RecurringPaymentOrigin): RecurringPaymentOriginAdopt {
         val originAdapter = core.offlineMutations.recurringPaymentCreateAdapter
@@ -290,6 +300,9 @@ internal class ExpenseManualCreation(private val core: ExpenseRepositoryCore) {
         return RecurringPaymentOriginAdopt.Bound
     }
 }
+
+private suspend fun ExpenseRepositoryCore.activeCreateRows(): List<OutboxRow> =
+    offlineMutations.outbox.observeActiveByTypes(setOf(PendingMutationType.CreateExpense), includeCompleted = true).first()
 
 private suspend fun classifyExactOrigin(
     rows: List<OutboxRow>,

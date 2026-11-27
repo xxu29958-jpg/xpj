@@ -60,7 +60,7 @@ class SheetKeyboardTaskTest {
             TicketboxTheme(skin = AppSkin.Midnight) {
                 PendingReviewSheetHost(
                     state = PendingReviewSheetHostState(com.ticketbox.viewmodel.PendingSheet.QuickMerchant(pendingExpense()),
-                        emptyList(), if (saving) setOf(1L) else emptySet(), 0, 0, 0, false, 0, 0, 31, failure,
+                        emptyList(), if (saving) setOf(1L) else emptySet(), false, 0, 0, 31, failure,
                         inputValues = originalInput, inputSaved = originalInput.value != null),
                     actions = PendingReviewSheetHostActions(onSaveQuickCategory = { _, _ -> },
                         onSaveQuickMerchant = { _, value -> sent += value; saving = true },

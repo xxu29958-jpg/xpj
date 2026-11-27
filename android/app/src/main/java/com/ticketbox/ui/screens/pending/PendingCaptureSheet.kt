@@ -32,6 +32,8 @@ import coil3.compose.AsyncImage
 import com.ticketbox.R
 import com.ticketbox.data.local.PendingMutationStatus
 import com.ticketbox.data.repository.MAX_UPLOAD_BATCH_ITEMS
+import com.ticketbox.domain.model.PendingPrimaryReviewAction
+import com.ticketbox.domain.model.pendingPrimaryReviewAction
 import com.ticketbox.domain.model.Expense
 import com.ticketbox.ui.asString
 import com.ticketbox.ui.components.AppAction
@@ -184,22 +186,48 @@ private fun PendingUploadOriginalUi.statusLabel(): Int = when {
 @Composable
 private fun PendingCaptureActions(state: PendingUiState, actions: PendingScreenChromeActions, onDismiss: () -> Unit) {
     val selection = actions.uploadSelection
+    val continuation = captureReviewTarget(state, selection.pendingCount)
     val primary = when {
         selection.pendingCount > 0 -> AppAction(
             text = if (selection.attempted) stringResource(R.string.pending_upload_selection_retry)
                 else stringResource(R.string.pending_capture_submit, selection.pendingCount),
             onClick = selection.onRetry, enabled = selection.canRetry && state.canStartUpload,
         )
+        continuation != null -> AppAction(
+            stringResource(if (continuation.bulk) R.string.journey_capture_bulk else R.string.journey_capture_review),
+            { onDismiss(); continuation.open(actions) },
+        )
         state.canRetryUpload -> AppAction(stringResource(R.string.pending_upload_retry_action), actions.onRetryCapacityUpload)
         else -> null
     }
     if (primary != null) AppActionRow(primary)
+    if (continuation != null && state.canRetryUpload) {
+        TextButton(onClick = actions.onRetryCapacityUpload) { Text(stringResource(R.string.pending_upload_retry_action)) }
+    }
     TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pending_capture_back)) }
     if (selection.pendingCount > 0) {
         TextButton(onClick = selection.onStop, enabled = !selection.accepting) { Text(stringResource(R.string.pending_upload_selection_stop)) }
     } else if (state.canStopUpload) {
         TextButton(onClick = actions.onDiscardCapacityUpload) { Text(stringResource(R.string.pending_upload_stop_action)) }
     }
+}
+
+internal data class CaptureReviewTarget(val ids: List<Long>) {
+    val bulk get() = ids.size > 1
+
+    fun open(actions: PendingScreenChromeActions) {
+        if (bulk) actions.onOpenUploadBulkConfirm(ids.toSet()) else actions.onOpenUploadExpense(ids.first())
+    }
+}
+
+internal fun captureReviewTarget(state: PendingUiState, selectionCount: Int): CaptureReviewTarget? {
+    if (selectionCount != 0 || state.uploading) return null
+    val uploaded = state.upload.originals.mapNotNull { it.expenseId }.distinct()
+    val items = state.items.associateBy { it.id }
+    val pending = uploaded.filter { it in items && it !in state.actionInProgressIds }
+    val ready = pending.filter { pendingPrimaryReviewAction(items.getValue(it)) == PendingPrimaryReviewAction.Confirm }
+    if (!state.readOnly && ready.size >= 2) return CaptureReviewTarget(ready)
+    return (pending.firstOrNull() ?: uploaded.firstOrNull())?.let { CaptureReviewTarget(listOf(it)) }
 }
 
 @Composable

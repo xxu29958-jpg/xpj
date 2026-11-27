@@ -36,9 +36,6 @@ internal data class PendingReviewSheetHostState(
     val sheet: PendingSheet,
     val categoryOptions: List<String>,
     val actionInProgressIds: Set<Long>,
-    val readyCount: Int,
-    val missingAmountSkip: Int,
-    val duplicateSkip: Int,
     val bulkRunning: Boolean,
     val bulkConfirmed: Int,
     val bulkTotal: Int,
@@ -212,9 +209,7 @@ private fun PendingReviewSheetContent(
         )
         is PendingSheet.BulkConfirm -> BulkConfirmSheetContent(
             state = BulkConfirmSheetState(
-                readyCount = state.readyCount,
-                missingAmountSkipCount = state.missingAmountSkip,
-                duplicateSkipCount = state.duplicateSkip,
+                snapshot = sheet,
                 inProgress = state.bulkRunning,
                 confirmedCount = state.bulkConfirmed,
                 totalCount = state.bulkTotal,

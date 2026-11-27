@@ -61,7 +61,7 @@ internal fun pendingPaneExit(
     bulkRunning: Boolean,
 ): PendingPaneExit = when (sheet) {
     PendingSheet.None -> PendingPaneExit(showAffordance = false, enabled = false)
-    PendingSheet.BulkConfirm -> PendingPaneExit(showAffordance = false, enabled = !bulkRunning)
+    is PendingSheet.BulkConfirm -> PendingPaneExit(showAffordance = false, enabled = !bulkRunning)
     is PendingSheet.MissingAmount -> PendingPaneExit(
         showAffordance = true,
         enabled = sheet.expense.id !in actionInProgressIds,
@@ -105,6 +105,7 @@ data class PendingScreenChromeActions(
     val uploadSelection: PendingUploadSelectionUiState,
     val requestedFilter: NeedsReviewFilter? = null,
     val onRequestedFilterConsumed: () -> Unit = {},
+    val onOpenUploadBulkConfirm: (Set<Long>) -> Unit = {},
     val onOpenUploadExpense: (Long) -> Unit = {},
     val onDismissCompletedUpload: () -> Unit = {},
     val onDismissEnrichment: () -> Unit = {},

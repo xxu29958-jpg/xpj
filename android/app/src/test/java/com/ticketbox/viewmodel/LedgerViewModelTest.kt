@@ -956,7 +956,7 @@ class LedgerBatchActionsTest {
 // passing as the wall-clock moves past that month.
 private const val FIXTURE_MONTH = "2026-05"
 
-private data class ManualCreateBehavior(
+internal data class ManualCreateBehavior(
     val failure: Throwable? = null,
     val pendingSync: Boolean = false,
     val accountingTime: ExpenseAccountingTime? = null,
@@ -1015,7 +1015,7 @@ class LedgerMonthResolutionTest {
     }
 }
 
-private class FakeLedgerActions(
+internal class FakeLedgerActions(
     expenses: List<Expense>,
     private val canModify: Boolean = true,
     private val batchResult: BatchApplyResult? = null,
@@ -1100,7 +1100,7 @@ private class FakeLedgerActions(
             amountCents = draft.amountCents ?: 0L,
             category = draft.category ?: "其他",
             merchant = draft.merchant ?: "手动",
-        ).copy(pendingSync = manualCreate.pendingSync, accountingTime = manualCreate.accountingTime)
+        ).copy(clientRef = draft.clientRef, pendingSync = manualCreate.pendingSync, accountingTime = manualCreate.accountingTime)
         confirmed = confirmed + created
         confirmedStream.value = confirmed.map { it.toStreamRow() }
         return Result.success(created)

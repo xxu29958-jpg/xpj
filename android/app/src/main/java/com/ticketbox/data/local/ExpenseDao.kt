@@ -358,6 +358,10 @@ interface ExpenseDao : BudgetReadProtectionDao, ExpenseFactQueryCacheDao, Expens
     )
     suspend fun getPending(ledgerId: String): List<ExpenseEntity>
 
+    @Query("""SELECT serverId FROM expenses WHERE ledgerId = :ledgerId AND status = 'pending'
+        AND serverId != :confirmedId ORDER BY createdAt DESC, serverId DESC LIMIT 1""")
+    fun observeNextPendingId(ledgerId: String, confirmedId: Long): Flow<Long?>
+
     @Query(
         "SELECT * FROM expenses WHERE ledgerId = :ledgerId AND serverId = :serverId LIMIT 1",
     )

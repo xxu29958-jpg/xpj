@@ -115,6 +115,21 @@ internal class ExpenseManualCreateOfflineTest : ExpensePendingRepositoryOutboxTe
     }
 
     @Test
+    fun repeatedLedgerDraftReadsItsOriginalAdmissionAndNextDraftCreatesAnotherRow() = runTest {
+        val pending = FakePendingMutationDao()
+        val dao = FakeExpenseDao()
+        val repo = createRepo(ManualCreateApi(), dao, outbox(pending))
+        val original = draft.copy(clientRef = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        val first = repo.createManualExpense(original).getOrThrow()
+        val retry = repo.createManualExpense(original.copy(merchant = "later edit")).getOrThrow()
+        val next = repo.createManualExpense(original.copy(clientRef = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")).getOrThrow()
+        assertEquals(first, retry)
+        assertTrue(first.id != next.id)
+        assertEquals(setOf(first.clientRef, next.clientRef), dao.getConfirmed(activeLedger).map { it.clientRef }.toSet())
+        assertEquals(2, pending.rows.size)
+    }
+
+    @Test
     fun `offline create writes a pending local row and queues CreateExpense`() = runTest {
         val dao = FakeExpenseDao()
         val pendingDao = FakePendingMutationDao()

@@ -10,6 +10,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import com.ticketbox.presentation.formatExpensePrimaryAmount
+import com.ticketbox.viewmodel.PendingSheet
 import com.ticketbox.R
 import com.ticketbox.ui.components.AppSheetAction
 import com.ticketbox.ui.components.AppSheetActionRow
@@ -32,18 +34,22 @@ internal fun BulkConfirmSheetContent(
         ) {
             StatLine(
                 label = stringResource(R.string.pending_bulk_sheet_stat_will_confirm),
-                value = stringResource(R.string.pending_bulk_sheet_stat_count, state.readyCount),
+                value = stringResource(R.string.pending_bulk_sheet_stat_count, state.snapshot.candidates.size),
             )
-            if (state.missingAmountSkipCount > 0) {
+            state.snapshot.candidates.take(5).forEach { expense ->
+                StatLine(expense.merchant.orEmpty(), formatExpensePrimaryAmount(expense))
+            }
+            if (state.snapshot.candidates.size > 5) Text(stringResource(R.string.journey_bulk_overflow, state.snapshot.candidates.size - 5))
+            if (state.snapshot.missingAmountSkipCount > 0) {
                 StatLine(
                     label = stringResource(R.string.pending_bulk_sheet_stat_skip_missing_amount),
-                    value = stringResource(R.string.pending_bulk_sheet_stat_count, state.missingAmountSkipCount),
+                    value = stringResource(R.string.pending_bulk_sheet_stat_count, state.snapshot.missingAmountSkipCount),
                 )
             }
-            if (state.duplicateSkipCount > 0) {
+            if (state.snapshot.duplicateSkipCount > 0) {
                 StatLine(
                     label = stringResource(R.string.pending_bulk_sheet_stat_skip_duplicate),
-                    value = stringResource(R.string.pending_bulk_sheet_stat_skip_duplicate_count, state.duplicateSkipCount),
+                    value = stringResource(R.string.pending_bulk_sheet_stat_skip_duplicate_count, state.snapshot.duplicateSkipCount),
                 )
             }
         }
@@ -51,7 +57,7 @@ internal fun BulkConfirmSheetContent(
         AppSheetActionRow(
             primary = AppSheetAction(
                 text = confirmButtonLabel(state),
-                enabled = !state.inProgress && state.readyCount > 0,
+                enabled = !state.inProgress && state.snapshot.candidates.size > 0,
                 onClick = actions.onConfirmReady,
             ),
             secondary = AppSheetAction(
@@ -64,9 +70,7 @@ internal fun BulkConfirmSheetContent(
 }
 
 internal data class BulkConfirmSheetState(
-    val readyCount: Int,
-    val missingAmountSkipCount: Int,
-    val duplicateSkipCount: Int,
+    val snapshot: PendingSheet.BulkConfirm,
     val inProgress: Boolean,
     val confirmedCount: Int,
     val totalCount: Int,
@@ -85,7 +89,7 @@ private fun confirmButtonLabel(
     state.inProgress && state.totalCount > 0 ->
         stringResource(R.string.pending_bulk_sheet_progress, state.confirmedCount, state.totalCount)
     state.inProgress -> stringResource(R.string.pending_bulk_sheet_in_progress)
-    else -> stringResource(R.string.pending_bulk_sheet_confirm_button, state.readyCount)
+    else -> stringResource(R.string.pending_bulk_sheet_confirm_button, state.snapshot.candidates.size)
 }
 
 @Composable

@@ -133,6 +133,7 @@ data class LedgerUiState(
     /** 账本币种（R13-6）：VM 由列表信封 capability 注入；null=未确认 → 手记禁提交
      *  （JPY 安装下速记不再按 CNY 默认币种落 FX 放大）。 */
     val ledgerCurrency: CurrencyCode? = null,
+    val sessionBindingKey: String = "",
     val undatedExpenseCountsByCurrency: Map<String?, Int> = emptyMap(),
     /** Display only, from the whole synced stream (not the filtered view): totals then name their ISO code. */
     val multiCurrencyLedger: Boolean = false,
@@ -551,6 +552,7 @@ class LedgerViewModel(
     }
 
     fun createManualExpense(draft: ExpenseDraft) {
+        if (_uiState.value.creatingManual) return
         viewModelScope.launch {
             if (blockManualCreateIfUnwritable(draft)) return@launch
             if (draft.amountCents == null && draft.originalAmountMinor == null) {

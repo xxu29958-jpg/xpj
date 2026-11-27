@@ -54,7 +54,7 @@ import com.ticketbox.ui.design.AppSpacing
 import com.ticketbox.ui.design.SettingsColors
 import com.ticketbox.ui.design.AppRadius
 import com.ticketbox.ui.design.AppTextHierarchy
-import com.ticketbox.ui.navigation.parsePairingQrLink
+import androidx.compose.ui.platform.LocalClipboardManager
 
 /**
  * BuildConfig-derived server-URL entry rules shared by the unbound auth
@@ -82,14 +82,10 @@ fun BindServerScreen(
     serverUrlEntry: ServerUrlEntryConfig,
     actions: BindServerActions,
 ) {
-    var serverUrl by rememberSaveable(serverUrlEntry.defaultUrl) { mutableStateOf(serverUrlEntry.defaultUrl) }
-    var pairingCode by rememberSaveable { mutableStateOf("") }
-    var confirmAbandonPending by remember { mutableStateOf(false) }
-    var scannedOrigin by rememberSaveable { mutableStateOf<String?>(null) }
-    var scanInvalid by remember { mutableStateOf(false) }
-    val canBind = !loading && serverUrl.isNotBlank() && pairingCode.length == BindingCodeLength
+    val form = rememberSaveable(serverUrlEntry, saver = PairingEntryForm.saver(serverUrlEntry)) { PairingEntryForm(serverUrlEntry) }
+    val canBind = !loading && form.complete
     val submitBind = {
-        if (canBind) actions.onBind(serverUrl, pairingCode)
+        if (canBind) actions.onBind(form.serverUrl, form.pairingCode)
     }
 
     AppPageScrollableColumn(
@@ -120,91 +116,101 @@ fun BindServerScreen(
         )
         AppStatusBanner(message = message, tone = MessageTone.Danger)
         BindingIntroduction()
-        ScanQrButton(
-            label = stringResource(R.string.qr_scan_pairing), enabled = !loading && !hasPendingEnrollment,
-            onResult = { raw ->
-                val scanned = parsePairingQrLink(raw)
-                scanInvalid = scanned == null
-                if (scanned != null) {
-                    serverUrl = scanned.serverUrl
-                    pairingCode = scanned.pairingCode
-                    scannedOrigin = scanned.serverUrl
-                }
-            },
+        PairingHandoffButtons(form, enabled = !loading && !hasPendingEnrollment)
+        PairingFields(form, serverUrlEntry.showInput, !loading, submitBind)
+        BindingRecoveryActions(loading, hasPendingEnrollment, actions)
+    }
+}
+
+@Composable
+private fun PairingHandoffButtons(form: PairingEntryForm, enabled: Boolean) {
+    val clipboard = LocalClipboardManager.current
+    ScanQrButton(
+        label = stringResource(R.string.qr_scan_pairing), enabled = enabled,
+        onResult = form::scan,
+    )
+    AppSecondaryButton(
+        text = stringResource(R.string.journey_pairing_paste), enabled = enabled,
+        onClick = { form.paste(clipboard.getText()?.text.orEmpty()) },
+    )
+    if (form.invalid) Text(stringResource(R.string.qr_pairing_invalid))
+    form.origin?.let { Text(stringResource(R.string.qr_pairing_ready, it)) }
+}
+
+@Composable
+private fun PairingFields(form: PairingEntryForm, showUrl: Boolean, enabled: Boolean, submitBind: () -> Unit) {
+    if (!showUrl) {
+        Text(
+            text = stringResource(R.string.bind_server_hint_no_url),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (scanInvalid) Text(stringResource(R.string.qr_pairing_invalid))
-        scannedOrigin?.let { Text(stringResource(R.string.qr_pairing_ready, it)) }
-        if (!serverUrlEntry.showInput) {
-            Text(
-                text = stringResource(R.string.bind_server_hint_no_url),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (serverUrlEntry.showInput) {
-            AppTextInput(
-                state = AppTextInputState(
-                    label = stringResource(R.string.bind_server_field_url_label),
-                    value = serverUrl,
-                    placeholder = stringResource(R.string.bind_server_field_url_placeholder),
-                    enabled = !loading,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
-                ),
-                actions = AppTextInputActions(onValueChange = {
-                    serverUrl = it
-                    scannedOrigin = null
-                }),
-                decorations = AppTextInputDecorations(
-                    trailingContent = { Icon(ImageVector.vectorResource(R.drawable.ic_lucide_link), contentDescription = null) },
-                ),
-            )
-        } else {
-            Text(stringResource(R.string.bind_server_configured_url, serverUrl),
-                style = MaterialTheme.typography.bodyMedium)
-        }
+    }
+    if (showUrl) {
         AppTextInput(
             state = AppTextInputState(
-                label = stringResource(R.string.bind_server_field_code_label),
-                value = pairingCode,
-                placeholder = stringResource(R.string.bind_server_field_code_placeholder),
-                enabled = !loading,
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.NumberPassword,
-                    imeAction = ImeAction.Done,
-                ),
+                label = stringResource(R.string.bind_server_field_url_label),
+                value = form.serverUrl,
+                placeholder = stringResource(R.string.bind_server_field_url_placeholder),
+                enabled = enabled,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
             ),
-            actions = AppTextInputActions(
-                onValueChange = { pairingCode = it.filter(Char::isDigit).take(BindingCodeLength) },
-                keyboardActions = KeyboardActions(onDone = { submitBind() }),
-            ),
+            actions = AppTextInputActions(onValueChange = form::changeUrl),
             decorations = AppTextInputDecorations(
-                trailingContent = { Icon(ImageVector.vectorResource(R.drawable.ic_lucide_key_round), contentDescription = null) },
+                trailingContent = { Icon(ImageVector.vectorResource(R.drawable.ic_lucide_link), contentDescription = null) },
             ),
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.contentGap)) {
-            Icon(ImageVector.vectorResource(R.drawable.ic_lucide_info), contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.smallGap)) {
-                Text(stringResource(R.string.bind_server_continuity_title),
-                    style = MaterialTheme.typography.titleSmall)
-                Text(stringResource(R.string.bind_server_continuity_body),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
+    } else {
+        Text(stringResource(R.string.bind_server_configured_url, form.serverUrl),
+            style = MaterialTheme.typography.bodyMedium)
+    }
+    AppTextInput(
+        state = AppTextInputState(
+            label = stringResource(R.string.bind_server_field_code_label),
+            value = form.pairingCode,
+            placeholder = stringResource(R.string.bind_server_field_code_placeholder),
+            enabled = enabled,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.NumberPassword,
+                imeAction = ImeAction.Done,
+            ),
+        ),
+        actions = AppTextInputActions(
+            onValueChange = form::changeCode,
+            keyboardActions = KeyboardActions(onDone = { submitBind() }),
+        ),
+        decorations = AppTextInputDecorations(
+            trailingContent = { Icon(ImageVector.vectorResource(R.drawable.ic_lucide_key_round), contentDescription = null) },
+        ),
+    )
+}
+
+@Composable
+private fun BindingRecoveryActions(loading: Boolean, hasPendingEnrollment: Boolean, actions: BindServerActions) {
+    var confirmAbandonPending by remember { mutableStateOf(false) }
+    Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.contentGap)) {
+        Icon(ImageVector.vectorResource(R.drawable.ic_lucide_info), contentDescription = null, tint = MaterialTheme.colorScheme.primary)
         Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.smallGap)) {
+            Text(stringResource(R.string.bind_server_continuity_title),
+                style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(R.string.bind_server_continuity_body),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.smallGap)) {
+        AppSecondaryButton(
+            text = stringResource(R.string.bind_server_button_join_with_invitation),
+            enabled = !loading,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = actions.onJoinWithInvitation,
+        )
+        if (hasPendingEnrollment) {
             AppSecondaryButton(
-                text = stringResource(R.string.bind_server_button_join_with_invitation),
+                text = stringResource(R.string.bind_server_button_abandon_pending),
                 enabled = !loading,
                 modifier = Modifier.fillMaxWidth(),
-                onClick = actions.onJoinWithInvitation,
+                onClick = { confirmAbandonPending = true },
             )
-            if (hasPendingEnrollment) {
-                AppSecondaryButton(
-                    text = stringResource(R.string.bind_server_button_abandon_pending),
-                    enabled = !loading,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = { confirmAbandonPending = true },
-                )
-            }
         }
     }
     if (confirmAbandonPending) {
@@ -235,7 +241,6 @@ fun BindServerScreen(
     }
 }
 
-private const val BindingCodeLength = 8
 
 @Composable
 private fun BindingIntroduction() {

@@ -21,7 +21,7 @@ class PendingPaneExitTest {
         listOf(
             PendingSheet.QuickCategory(reviewExpense(1L)),
             PendingSheet.QuickMerchant(reviewExpense(2L)),
-            PendingSheet.BulkConfirm,
+            PendingSheet.BulkConfirm(emptyList(), 0, 0),
         ).forEach { sheet ->
             assertEquals(
                 PendingPaneExit(showAffordance = false, enabled = true),
@@ -80,7 +80,7 @@ class PendingPaneExitTest {
         assertEquals(
             PendingPaneExit(showAffordance = false, enabled = false),
             pendingPaneExit(
-                PendingSheet.BulkConfirm,
+                PendingSheet.BulkConfirm(emptyList(), 0, 0),
                 actionInProgressIds = emptySet(),
                 bulkRunning = true,
             ),

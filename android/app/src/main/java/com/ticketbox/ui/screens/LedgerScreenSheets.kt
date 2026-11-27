@@ -1,12 +1,12 @@
 package com.ticketbox.ui.screens
 
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -15,22 +15,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
 import com.ticketbox.R
-import com.ticketbox.domain.model.CurrencyCode
 import com.ticketbox.domain.model.shiftLedgerMonth
 import com.ticketbox.ui.asString
+import com.ticketbox.ui.components.AppSheetScaffold
 import com.ticketbox.ui.components.MonthPickerListState
 import com.ticketbox.ui.components.MonthPickerSheet
 import com.ticketbox.ui.components.displayMonthLabel
-import com.ticketbox.ui.screens.ledger.LedgerMonthStepper
-import com.ticketbox.ui.screens.ledger.LedgerMonthStepperState
-import com.ticketbox.ui.components.AppSheetScaffold
+import com.ticketbox.ui.screens.ledger.LedgerBulkEditSheet
 import com.ticketbox.ui.screens.ledger.LedgerBulkEditSheetActions
 import com.ticketbox.ui.screens.ledger.LedgerBulkEditSheetState
-import com.ticketbox.ui.screens.ledger.LedgerBulkEditSheet
+import com.ticketbox.ui.screens.ledger.LedgerMonthStepper
+import com.ticketbox.ui.screens.ledger.LedgerMonthStepperState
 import com.ticketbox.ui.screens.ledger.LedgerToolsSheet
 import com.ticketbox.ui.screens.ledger.LedgerToolsSheetActions
 import com.ticketbox.ui.screens.ledger.LedgerToolsSheetState
@@ -108,34 +106,49 @@ private fun LedgerManualSheetHost(
     chromeState: LedgerScreenChromeState,
     actions: LedgerScreenActions,
 ) {
-    if (!chromeState.showManualSheet || state.readOnly) return
-    val dismissManualSheet = {
-        chromeState.showManualSheet = false
-        actions.onManualCreateSettled()
+    if (state.readOnly) {
+        LaunchedEffect(Unit) { chromeState.showManualSheet = false }
+        return
     }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val draftState = rememberSaveableStateHolder()
-    ModalBottomSheet(onDismissRequest = dismissManualSheet, sheetState = sheetState) {
-        // The dialog has its own window registry. Keep its draft with this ledger task
-        // while the App temporarily replaces the business content with an authentication gate.
-        draftState.SaveableStateProvider("manual-entry") {
-            PreparedManualExpenseSheet(state, actions, dismissManualSheet)
+    val binding = state.sessionBindingKey
+    val session = rememberSaveable(binding, saver = LedgerManualEntrySession.saver(binding)) { LedgerManualEntrySession(binding) }
+    session.invalidateIfChanged(state.ledgerCurrency)
+    LaunchedEffect(state.manualCreateResult) {
+        val receipt = state.manualCreateResult ?: return@LaunchedEffect
+        chromeState.lastManualCreation = receipt
+        if (session.accepted(receipt.clientRef)) {
+            chromeState.showManualSheet = session.continued
+            actions.onManualCreateSettled()
         }
+    }
+    if (!chromeState.showManualSheet) return
+    val dismiss = {
+        if (state.manualCreateResult?.clientRef != session.editor?.value?.clientRef || state.manualCreateResult == null) {
+            chromeState.showManualSheet = false
+            actions.onManualCreateSettled()
+        }
+    }
+    com.ticketbox.ui.components.AppBusyGuardedSheet(
+        isSubmitting = state.creatingManual, onDismiss = dismiss, skipPartiallyExpanded = true,
+    ) {
+        PreparedManualExpenseSheet(state, actions, session, dismiss)
     }
 }
 
 @Composable
-private fun PreparedManualExpenseSheet(state: LedgerUiState, actions: LedgerScreenActions, onDismiss: () -> Unit) {
-    var currency by rememberSaveable { mutableStateOf<CurrencyCode?>(null) }
+private fun PreparedManualExpenseSheet(state: LedgerUiState, actions: LedgerScreenActions,
+    session: LedgerManualEntrySession, onDismiss: () -> Unit) {
     var loading by remember { mutableStateOf(true) }
     var attempt by remember { mutableIntStateOf(0) }
-    LaunchedEffect(attempt) {
-        if (currency != null) { loading = false; return@LaunchedEffect }
-        loading = true
-        currency = actions.onPrepareManualCreate()
-        loading = false
+    val captured = session.currency
+    LaunchedEffect(attempt, captured) {
+        if (captured != null) session.prepared(captured)
+        else {
+            loading = true
+            session.prepared(actions.onPrepareManualCreate())
+            loading = false
+        }
     }
-    val captured = currency
     if (captured == null) {
         AppSheetScaffold(title = stringResource(R.string.ledger_manual_sheet_title)) {
             if (loading) {
@@ -147,19 +160,22 @@ private fun PreparedManualExpenseSheet(state: LedgerUiState, actions: LedgerScre
             }
         }
     } else {
-        ManualExpenseSheet(
-            state = ManualExpenseSheetState(
-                categories = state.categories,
-                saving = state.creatingManual,
-                recentMerchants = state.recentMerchants,
-                initialCurrency = captured,
-                errorMessage = state.manualCreateError?.asString(),
-            ),
-            actions = ManualExpenseSheetActions(
-                onCreate = actions.onManualCreate,
-                onDismiss = onDismiss,
-            ),
-        )
+        val editor = session.editor ?: return
+        androidx.compose.runtime.key(editor.value.clientRef) {
+            ManualExpenseForm(
+                state = ManualExpenseSheetState(categories = state.categories, saving = state.creatingManual,
+                    recentMerchants = state.recentMerchants, initialCurrency = editor.value.currency,
+                    ledgerHomeCurrency = editor.value.homeCurrency, continued = session.continued,
+                    errorMessage = state.manualCreateError?.asString()),
+                actions = ManualExpenseSheetActions(
+                    onCreate = { session.nextFunding = null; actions.onManualCreate(it) },
+                    onCreateAndContinue = { draft, funding -> session.nextFunding = funding; actions.onManualCreate(draft) },
+                    onDiscard = { session.discard(); actions.onManualCreateSettled() },
+                    onDismiss = onDismiss,
+                ),
+                editor = editor,
+            )
+        }
     }
 }
 

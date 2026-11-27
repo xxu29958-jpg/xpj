@@ -99,13 +99,6 @@ private fun LedgerScreenEffects(
     actions: LedgerScreenActions,
     chromeState: LedgerScreenChromeState,
 ) {
-    LaunchedEffect(state.manualCreateResult) {
-        if (state.manualCreateResult != null) {
-            chromeState.showManualSheet = false
-            chromeState.lastManualCreation = state.manualCreateResult
-            actions.onManualCreateSettled()
-        }
-    }
     LaunchedEffect(state.batchDone) {
         if (state.batchDone) {
             chromeState.showBulkEdit = false

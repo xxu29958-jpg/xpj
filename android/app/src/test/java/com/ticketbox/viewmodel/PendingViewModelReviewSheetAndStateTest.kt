@@ -92,7 +92,7 @@ internal class PendingViewModelReviewSheetAndStateTest : PendingViewModelReviewT
         assertEquals(PendingSheet.None, vm.uiState.value.activeSheet)
 
         vm.openBulkConfirm()
-        assertEquals(PendingSheet.BulkConfirm, vm.uiState.value.activeSheet)
+        assertTrue(vm.uiState.value.activeSheet is PendingSheet.BulkConfirm)
     }
 
     @Test

@@ -3,6 +3,9 @@ package com.ticketbox.ui.navigation
 import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.State
+import com.ticketbox.data.repository.LedgerAccessContext
+import com.ticketbox.data.repository.logicalBindingAdapter
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -20,7 +23,6 @@ import com.ticketbox.viewmodel.LedgerExportOutcome
 import com.ticketbox.viewmodel.LedgerViewModel
 import com.ticketbox.viewmodel.LedgerDataQualityFilter
 import com.ticketbox.ui.components.LocalAccountingDateReview
-import kotlinx.coroutines.flow.map
 
 @Composable
 internal fun LedgerRoute(
@@ -30,8 +32,8 @@ internal fun LedgerRoute(
     initialDataQualityFilter: LedgerDataQualityFilter? = null,
     onBack: (() -> Unit)? = null,
 ) {
-    val binding by remember(screenFactory) { screenFactory.repository.observeLedgerAccess().map { it?.binding } }
-        .collectAsStateWithLifecycle(initialValue = screenFactory.repository.captureDeferredLedgerBinding())
+    val access by rememberLedgerAccess(screenFactory)
+    val binding = access?.binding
     val ledgerFactory = remember(screenFactory, shellState, initialDataQualityFilter) {
         screenFactory.repositoryViewModelFactory(shellState::markFinancialDataChanged, initialDataQualityFilter)
     }
@@ -79,18 +81,20 @@ internal fun LedgerRoute(
     }
 
     key(binding) {
-    binding?.let { ManualTemplateHost(it, screenFactory.repository::captureDeferredLedgerBinding,
-        shellState.launchAction, state, ledgerScreenActions(ledgerViewModel, navController, shellState, onBack)) }
-    LedgerScreen(
-        state = state,
-        launchRequest = LedgerLaunchRequest(
-            openManualEntryRequested = shellState.launchAction.pending is LaunchAction.OpenManualEntry,
-            onManualEntryConsumed = {
-                if (shellState.launchAction.pending is LaunchAction.OpenManualEntry) shellState.launchAction.consume()
-            },
-        ),
-        actions = ledgerScreenActions(ledgerViewModel, navController, shellState, onBack),
-    ) }
+        val actions = ledgerScreenActions(ledgerViewModel, navController, shellState, onBack)
+        val boundActions = actions.copy(onManualCreate = {
+            if (binding != null && screenFactory.repository.captureDeferredLedgerBinding() == binding) actions.onManualCreate(it)
+        })
+        binding?.let { ManualTemplateHost(it, screenFactory.repository::captureDeferredLedgerBinding, shellState.launchAction, state, boundActions) }
+        LedgerScreen(
+            state = state.copy(readOnly = state.readOnly || access?.canModify != true, sessionBindingKey = binding?.let(logicalBindingAdapter::toJson).orEmpty()),
+            launchRequest = LedgerLaunchRequest(
+                openManualEntryRequested = shellState.launchAction.pending is LaunchAction.OpenManualEntry,
+                onManualEntryConsumed = { shellState.launchAction.consume(LaunchAction.OpenManualEntry) },
+            ),
+            actions = boundActions,
+        )
+    }
 }
 
 @Composable
@@ -176,4 +180,13 @@ private fun ApplyPendingLedgerDrill(
             null -> Unit
         }
     }
+}
+
+@Composable
+private fun rememberLedgerAccess(screenFactory: MainScreenFactory): State<LedgerAccessContext?> {
+    return remember(screenFactory) { screenFactory.repository.observeLedgerAccess() }.collectAsStateWithLifecycle(
+        initialValue = screenFactory.repository.captureDeferredLedgerBinding()?.let {
+            LedgerAccessContext(it, screenFactory.repository.canModifyLedger())
+        },
+    )
 }

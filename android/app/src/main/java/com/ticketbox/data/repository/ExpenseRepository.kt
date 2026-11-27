@@ -27,6 +27,8 @@ import com.ticketbox.domain.model.MonthlyStats
 import com.ticketbox.domain.model.ProtectedImage
 import com.ticketbox.domain.model.RepaymentDraft
 import com.ticketbox.domain.model.ServerSettings
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filterNotNull
 
@@ -88,7 +90,7 @@ class ExpenseRepository internal constructor(
     private val pendingRepository = ExpensePendingRepository(core)
     private val factInputs = pendingRepository.originalInputs
     override val originalInputs: ExpenseFactInputActions get() = factInputs
-    private val ledgerRepository = ExpenseLedgerRepositoryActions(core)
+    private val ledgerRepository = ExpenseLedgerRepositoryActions(core, manualCreation)
     private val statsRepository = ExpenseStatsRepositoryActions(core, ledgerRepository)
     private val searchRepository = ExpenseSearchRepositoryActions(core, pendingRepository, binding.settingsStore)
     private val detailRepository = ExpenseDetailRepository(core)
@@ -337,6 +339,13 @@ class ExpenseRepository internal constructor(
 
     override fun captureDeferredLedgerBinding(): LogicalSessionBinding? =
         core.ledgerRequestGuard.captureLogicalBinding()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal fun observeNextPendingId(binding: LogicalSessionBinding, confirmedId: Long): Flow<Long?> =
+        observeLedgerAccess().flatMapLatest { access ->
+            if (access?.binding == binding) core.expenseDao.observeNextPendingId(binding.ledgerId, confirmedId)
+            else flowOf(null)
+        }
 
     internal fun observeLedgerAccess(): Flow<LedgerAccessContext?> = core.apiProvider.observeActiveLedgerAccess()
 

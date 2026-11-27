@@ -1,12 +1,8 @@
 package com.ticketbox.ui.screens
-import com.ticketbox.data.repository.readExpenseFunding
 
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -15,19 +11,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import com.ticketbox.viewmodel.toSavedJson
 import com.ticketbox.R
 import com.ticketbox.domain.model.CurrencyCode
 import com.ticketbox.domain.model.DEFAULT_EXPENSE_CATEGORIES
 import com.ticketbox.domain.model.ExpenseDraft
+import com.ticketbox.domain.model.FinancialAccount
 import com.ticketbox.domain.model.MessageTone
 import com.ticketbox.domain.model.RecentMerchant
-import com.ticketbox.domain.model.normalizeExpenseCategory
+import com.ticketbox.presentation.parseMinorAmount
 import com.ticketbox.ui.components.AppCompactChips
 import com.ticketbox.ui.components.AppFilterChip
 import com.ticketbox.ui.components.AppFilterChipOptions
@@ -35,15 +33,7 @@ import com.ticketbox.ui.components.AppSheetAction
 import com.ticketbox.ui.components.AppSheetActionFeedback
 import com.ticketbox.ui.components.AppSheetActionFeedbackState
 import com.ticketbox.ui.components.AppSheetScaffold
-import com.ticketbox.presentation.formatMinorAmountInput
-import com.ticketbox.presentation.nowUtcIso
-import com.ticketbox.presentation.parseMinorAmount
 import com.ticketbox.ui.design.AppSpacing
-import com.ticketbox.ui.screens.expense.ExpenseCurrencyFields
-import com.ticketbox.ui.screens.expense.ExpenseCurrencyFieldOptions
-import com.ticketbox.ui.screens.expense.ExpenseEditTextField
-import com.ticketbox.ui.screens.expense.ExpenseEditTextFieldState
-import com.ticketbox.viewmodel.summary
 
 data class ManualExpenseSheetState(
     val categories: List<String>,
@@ -53,11 +43,14 @@ data class ManualExpenseSheetState(
     val ledgerHomeCurrency: CurrencyCode = initialCurrency,
     val errorMessage: String? = null,
     val editable: Boolean = true,
+    val continued: Boolean = false,
 )
 
 data class ManualExpenseSheetActions(
     val onCreate: (ExpenseDraft) -> Unit,
     val onDismiss: () -> Unit,
+    val onCreateAndContinue: ((ExpenseDraft, String) -> Unit)? = null,
+    val onDiscard: (() -> Unit)? = null,
 )
 
 data class ManualExpenseSheetInitials(
@@ -72,18 +65,6 @@ data class ManualExpenseSheetInitials(
     val categoryChoice: String? = null,
 )
 
-data class ManualExpenseSheetDraft(
-    val amountText: String,
-    val currency: CurrencyCode,
-    val merchant: String,
-    val category: String,
-    val note: String,
-    val expenseTime: String,
-    val timeFormJson: String? = null,
-    val fundingJson: String = "[]",
-    val categoryChoice: String? = null,
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ManualExpenseSheet(
@@ -92,74 +73,27 @@ fun ManualExpenseSheet(
     initials: ManualExpenseSheetInitials = ManualExpenseSheetInitials(),
     onDraftChange: ((ManualExpenseSheetDraft) -> Unit)? = null,
 ) {
-    var amountText by rememberSaveable {
-        mutableStateOf(initials.amountText ?: formatMinorAmountInput(initials.amountMinor, state.initialCurrency))
-    }
-    val homeCurrency by rememberSaveable { mutableStateOf(state.ledgerHomeCurrency) }
-    var currency by rememberSaveable { mutableStateOf(state.initialCurrency) }
-    var merchant by rememberSaveable { mutableStateOf(initials.merchant) }
-    var category by rememberSaveable {
-        mutableStateOf(initials.category.ifBlank { DEFAULT_EXPENSE_CATEGORIES.first() })
-    }
-    var note by rememberSaveable { mutableStateOf(initials.note) }
-    var categoryChoice by rememberSaveable { mutableStateOf(initials.categoryChoice) }
-    var fundingJson by rememberSaveable { mutableStateOf(initials.fundingJson) }
-    val (timeForm, setTimeForm) = com.ticketbox.ui.screens.expense.rememberExpenseTimeForm(
-        "manual", initials.expenseTime ?: nowUtcIso(), saved = initials.timeFormJson,
-    )
-    val time = timeForm.resolve()
-    val expenseTime = time.instant.orEmpty()
+    val editor = rememberManualEditor { initials.toDraft(state.initialCurrency) }
+    LaunchedEffect(editor.value) { onDraftChange?.invoke(editor.value) }
+    ManualExpenseForm(state, actions, editor)
+}
+
+@Composable
+internal fun ManualExpenseForm(state: ManualExpenseSheetState, actions: ManualExpenseSheetActions, editor: ManualDraftEditor) {
+    val form = editor.value
+    val time = editor.timeForm()
     var message by rememberSaveable { mutableStateOf<String?>(null) }
-    val invalidAmountMessage = stringResource(R.string.ledger_manual_amount_invalid)
-    val timeErrorMessage = time.error?.let { stringResource(it) }
-    LaunchedEffect(amountText, currency, merchant, category, note, timeForm, fundingJson, categoryChoice) {
-        onDraftChange?.invoke(
-            ManualExpenseSheetDraft(
-                amountText = amountText,
-                currency = currency,
-                merchant = merchant,
-                category = category,
-                note = note,
-                expenseTime = expenseTime,
-                timeFormJson = timeForm.toSavedJson(),
-                fundingJson = fundingJson,
-                categoryChoice = categoryChoice,
-            ),
-        )
-    }
+    var accounts by remember { mutableStateOf(emptyList<FinancialAccount>()) }
+    val invalidAmount = stringResource(R.string.ledger_manual_amount_invalid)
+    val timeError = time.resolve().error?.let { stringResource(it) }
 
-    fun draftOrMessage(): ExpenseDraft? {
-        val originalMinor = parseMinorAmount(amountText, currency)
-        if (originalMinor == null) {
-            message = invalidAmountMessage
-            return null
-        }
-        if (timeErrorMessage != null) { message = timeErrorMessage; return null }
-        val funding = try { readExpenseFunding(fundingJson, currency, originalMinor) } catch (error: IllegalArgumentException) {
-            message = error.message; return null
-        }
-        return ExpenseDraft(
-            funding = funding,
-            amountCents = null,
-            originalCurrencyCode = currency,
-            originalAmountMinor = originalMinor,
-            merchant = merchant.ifBlank { null },
-            category = normalizeExpenseCategory(category),
-            categoryChoice = categoryChoice,
-            note = note,
-            expenseTime = time.instant,
-            timeInput = time.input,
-            tags = null,
-            valueScore = null,
-            regretScore = null,
-            ledgerHomeCurrency = homeCurrency,
-        )
-    }
-
-    fun submitDraft() {
-        submitManualExpenseDraft(state.editable, state.saving, ::draftOrMessage) { draft ->
-            message = null
-            actions.onCreate(draft)
+    fun submit(continueEntry: Boolean) {
+        if (!state.editable || state.saving) return
+        val outcome = form.submission(state.ledgerHomeCurrency, time, invalidAmount, timeError)
+        message = outcome.exceptionOrNull()?.message
+        outcome.onSuccess { draft ->
+            if (continueEntry) actions.onCreateAndContinue?.invoke(draft, form.nextFunding(accounts))
+            else actions.onCreate(draft)
         }
     }
 
@@ -175,103 +109,24 @@ fun ManualExpenseSheet(
                     feedbackMessage = message ?: state.errorMessage,
                     saving = state.saving,
                     editable = state.editable,
-                    onDismiss = actions.onDismiss,
-                    onSubmit = ::submitDraft,
+                    actions = actions,
+                    onSubmit = ::submit,
                 )
             },
         ) {
-            ExpenseCurrencyFields(
-                    currency = currency,
-                    onCurrencyChange = {
-                        currency = it
-                },
-                amountText = amountText,
-                onAmountChange = { amountText = it },
-                options = ExpenseCurrencyFieldOptions(
-                    enabled = fieldsEnabled,
-                    autoFocusAmount = false,
-                    showFxHint = false,
-                    showSectionTitle = false,
-                    supportingText = stringResource(R.string.ledger_manual_amount_supporting_text),
-                ),
-            )
-            ExpenseEditTextField(
-                state = ExpenseEditTextFieldState(
-                    label = stringResource(R.string.ledger_manual_merchant_label),
-                    value = merchant,
-                    placeholder = stringResource(R.string.ledger_manual_merchant_placeholder),
-                    enabled = fieldsEnabled,
-                ),
-                onValueChange = { merchant = it },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            ManualRecentMerchantsSection(
-                recentMerchants = state.recentMerchants,
-                selectedMerchant = merchant,
-                enabled = fieldsEnabled,
-                onPick = { picked ->
-                    merchant = picked.merchant
-                    category = picked.category
-                    categoryChoice = categoryChoice.takeIf { it == "one_off" }
-                },
-            )
-            ExpenseFundingFields(fundingJson, ExpenseFundingAmount(currency, parseMinorAmount(amountText, currency)), fieldsEnabled) { fundingJson = it }
-            ExpenseEditTextField(
-                state = ExpenseEditTextFieldState(
-                    label = stringResource(R.string.ledger_manual_category_label),
-                    value = category,
-                    enabled = fieldsEnabled,
-                ),
-                onValueChange = { category = it; if (categoryChoice != "one_off") categoryChoice = "manual" },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            ManualCategoryChoices(
-                categories = state.categories,
-                selectedCategory = category,
-                enabled = fieldsEnabled,
-                onCategoryChange = { category = it; if (categoryChoice != "one_off") categoryChoice = "manual" },
-            )
-            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                Text(stringResource(R.string.category_single_use), modifier = Modifier.weight(1f))
-                com.ticketbox.ui.components.AppSwitch(
-                    checked = categoryChoice == "one_off",
-                    onCheckedChange = { categoryChoice = if (it) "one_off" else "manual" },
-                    enabled = fieldsEnabled,
-                    contentDescription = stringResource(R.string.category_single_use),
-                    modifier = Modifier.testTag("manual-category-single-use"),
-                )
+            if (state.continued) Text(stringResource(R.string.journey_manual_saved))
+            ManualAmountMerchantFields(editor, state, fieldsEnabled)
+            ExpenseFundingFields(form.fundingJson, ExpenseFundingAmount(form.currency, parseMinorAmount(form.amountText, form.currency),
+                onAccounts = { accounts = it }), fieldsEnabled) { editor.edit { copy(fundingJson = it) } }
+            ManualCategoryFields(editor, state.categories, fieldsEnabled)
+            ManualNoteAndTime(editor, time, fieldsEnabled)
+            if (form.edited && actions.onDiscard != null) {
+                androidx.compose.material3.TextButton(onClick = actions.onDiscard, enabled = fieldsEnabled) {
+                    Text(stringResource(R.string.journey_manual_discard))
+                }
             }
-            ExpenseEditTextField(
-                state = ExpenseEditTextFieldState(
-                    label = stringResource(R.string.ledger_manual_note_label),
-                    value = note,
-                    enabled = fieldsEnabled,
-                    singleLine = false,
-                    minLines = 1,
-                ),
-                onValueChange = { note = it },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            // Most entries are for now: the date stays one row until someone needs to change it.
-            com.ticketbox.ui.screens.settings.SettingsDetailRow(
-                title = stringResource(R.string.calendar_input_title),
-                subtitle = timeForm.summary(),
-                icon = R.drawable.ic_lucide_calendar_check,
-                modifier = Modifier.testTag("manual-expense-time-section"),
-            ) { com.ticketbox.ui.screens.expense.ExpenseTimeEditor(timeForm, setTimeForm, fieldsEnabled, showTitle = false) }
         }
     }
-}
-
-private fun submitManualExpenseDraft(
-    editable: Boolean,
-    saving: Boolean,
-    draft: () -> ExpenseDraft?,
-    onCreate: (ExpenseDraft) -> Unit,
-) {
-    if (!editable || saving) return
-    val created = draft() ?: return
-    onCreate(created)
 }
 
 @Composable
@@ -279,8 +134,8 @@ private fun ManualExpenseActionSlot(
     feedbackMessage: String?,
     saving: Boolean,
     editable: Boolean,
-    onDismiss: () -> Unit,
-    onSubmit: () -> Unit,
+    actions: ManualExpenseSheetActions,
+    onSubmit: (Boolean) -> Unit,
 ) {
     AppSheetActionFeedback(
         state = AppSheetActionFeedbackState(
@@ -295,28 +150,15 @@ private fun ManualExpenseActionSlot(
             },
             icon = Icons.Filled.Check,
             enabled = editable && !saving,
-            onClick = onSubmit,
+            onClick = { onSubmit(false) },
         ),
+        secondary = actions.onCreateAndContinue?.let {
+            AppSheetAction(stringResource(R.string.journey_manual_continue), enabled = editable && !saving, onClick = { onSubmit(true) })
+        },
     )
-    androidx.compose.material3.TextButton(onClick = onDismiss, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
+    androidx.compose.material3.TextButton(onClick = actions.onDismiss, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.common_cancel))
     }
-}
-
-@Composable
-private fun ManualRecentMerchantsSection(
-    recentMerchants: List<RecentMerchant>,
-    selectedMerchant: String,
-    enabled: Boolean = true,
-    onPick: (RecentMerchant) -> Unit,
-) {
-    if (recentMerchants.isEmpty()) return
-    ManualRecentMerchants(
-        recentMerchants = recentMerchants,
-        selectedMerchant = selectedMerchant,
-        enabled = enabled,
-        onPick = onPick,
-    )
 }
 
 @Composable
@@ -352,12 +194,13 @@ internal fun ManualCategoryChoices(
  * so this is not an AI/OCR auto-fill of a blank field.
  */
 @Composable
-private fun ManualRecentMerchants(
+internal fun ManualRecentMerchants(
     recentMerchants: List<RecentMerchant>,
     selectedMerchant: String,
     enabled: Boolean = true,
     onPick: (RecentMerchant) -> Unit,
 ) {
+    if (recentMerchants.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.miniGap)) {
         Text(
             text = stringResource(R.string.ledger_manual_recent_label),

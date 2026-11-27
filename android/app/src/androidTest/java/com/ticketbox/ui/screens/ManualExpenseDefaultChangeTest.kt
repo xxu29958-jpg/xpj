@@ -43,7 +43,7 @@ class ManualExpenseDefaultChangeTest {
                         submitted += draft
                         val currency = requireNotNull(draft.originalCurrencyCode)
                         state.value = state.value.copy(manualCreateResult = receipt.copy(
-                            id = submitted.size.toLong(), publicId = "manual-${submitted.size}",
+                            clientRef = draft.clientRef, id = submitted.size.toLong(), publicId = "manual-${submitted.size}",
                             amountCents = draft.originalAmountMinor, homeAmountCents = draft.originalAmountMinor,
                             homeCurrency = currency, homeCurrencyCode = currency.storageKey,
                             originalCurrency = currency, originalCurrencyCode = currency,

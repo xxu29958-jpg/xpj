@@ -462,6 +462,10 @@ private class FakeExpenseDao : ExpenseDao, ExpenseFactQueryCacheDao by ExpenseFa
             .sortedByDescending { it.expenseTime ?: it.confirmedAt ?: it.createdAt }
     }
 
+    override fun observeNextPendingId(ledgerId: String, confirmedId: Long) = kotlinx.coroutines.flow.flow {
+        emit(getPending(ledgerId).mapNotNull { it.serverId }.firstOrNull { it != confirmedId })
+    }
+
     override suspend fun getPending(ledgerId: String): List<ExpenseEntity> {
         return expenses.values
             .filter { it.ledgerId == ledgerId && it.status == "pending" }

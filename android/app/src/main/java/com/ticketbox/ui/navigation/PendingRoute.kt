@@ -128,6 +128,9 @@ internal fun PendingRoute(
 /** Re-entry updates the queue and reference query without replacing the open command basis. */
 @Composable
 private fun PendingReturnRefresh(viewModel: PendingViewModel, shellState: MainShellState) {
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+        if (viewModel.hasPausedEnrichment) viewModel.refresh()
+    }
     LaunchedEffect(shellState.pendingFilterRequest.pending) {
         if (shellState.pendingFilterRequest.pending != null) viewModel.refresh()
     }
@@ -157,6 +160,7 @@ internal fun pendingScreenChromeActions(
     onUploadScreenshot = onUploadScreenshot,
     onOpenRepaymentReview = navigation.onOpenRepaymentReview,
     onOpenDataQuality = navigation.onOpenDataQuality,
+    onOpenUploadBulkConfirm = viewModel::openBulkConfirm,
     onOpenUploadExpense = navigation.onOpenUploadExpense,
     onRetryEnrichment = viewModel::retryEnrichmentObservation,
     onDismissEnrichment = viewModel::dismissEnrichmentFeedback,
@@ -188,7 +192,7 @@ private fun pendingReviewFlowActions(viewModel: PendingViewModel): PendingReview
             onOpenDuplicate = viewModel::openDuplicateAction,
         ),
         queue = PendingQueueReviewActions(
-            onOpenBulkConfirm = viewModel::openBulkConfirm,
+            onOpenBulkConfirm = { viewModel.openBulkConfirm() },
             onUndoReject = viewModel::undoReject,
         ),
     )

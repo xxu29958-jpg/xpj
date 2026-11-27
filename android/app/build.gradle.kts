@@ -446,6 +446,8 @@ dependencies {
     testImplementation(libs.kotlin.test)
     testImplementation(libs.coroutines.test)
     testImplementation(libs.robolectric)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
     // Worker/request checks and the isolated scheduler-continuation test
     // share the production WorkManager version.
     testImplementation(libs.androidx.work.testing)

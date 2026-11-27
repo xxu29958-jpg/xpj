@@ -342,6 +342,11 @@ private fun androidx.navigation.NavGraphBuilder.addExpenseEditRoute(runtime: Mai
                 financialDataRevision = runtime.shellState.financialDataRevision,
                 exit = ExpenseEditExitActions(
                     onBack = { runtime.navController.popBackStack() },
+                    onOpenNextPending = { id, adviceInputsChanged ->
+                        runtime.shellState.markExpenseEditCompleted()
+                        if (adviceInputsChanged) runtime.screenFactory.budgetRepository.invalidateBudgetAdvice()
+                        runtime.navController.navigate(expenseRoute(id)) { popUpTo(EXPENSE_ROUTE) { inclusive = true } }
+                    },
                     onCompleted = { adviceInputsChanged ->
                         runtime.shellState.markExpenseEditCompleted()
                         // Narrow hook (218-B4 review P2-19): only edits that moved
