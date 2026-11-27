@@ -147,9 +147,9 @@ SOFTWARE.
         <div class="service-detail" id="productState">正在读取绑定状态</div>
       </div>
       <div class="service-actions product-actions">
-        <a class="product-link" id="productHomeLink" href="/web" hidden>打开桌面账本 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-up-right"></use></svg></a>
+        <a class="product-link" id="productHomeLink" href="/web/pending" hidden>打开桌面账本 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-up-right"></use></svg></a>
         <span class="product-actions" id="productPairGroup" hidden>
-          <label>设备连接码<input type="text" id="pairingCodeInput" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8 位数字" aria-label="绑定此电脑的 8 位码"></label>
+          <label>设备连接码<input type="text" id="pairingCodeInput" inputmode="numeric" pattern="[0-9]{8}" maxlength="256" placeholder="8 位数字" aria-label="绑定此电脑的 8 位码"></label>
           <button class="button button-primary" id="pairAction" type="button" onclick="pairProduct()">连接此电脑 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-right"></use></svg></button>
           <button class="button" id="desktopPairingCodeAction" type="button" disabled onclick="act('open_pairing', this)">获取拥有者绑定码 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-right"></use></svg></button>
         </span>

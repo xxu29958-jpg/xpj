@@ -41,6 +41,13 @@ from app.routes._web_expense_return_context import (
     return_label,
 )
 from app.routes._web_funding import funding_options, parse_funding
+from app.routes._web_manual_continue import (
+    carried_manual_query_values,
+    manual_continue_error_json,
+    manual_continue_success_response,
+    recurring_commitment_values,
+    wants_inline_manual_continue,
+)
 from app.routes.web_common import (
     LocalOnly,
     _base_ctx,
@@ -55,14 +62,17 @@ from app.schemas import ExpenseManualCreateRequest
 from app.services.category_service import list_ledger_category_options
 from app.services.currency_common import (
     minor_amount_label,
-    minor_amount_value,
     normalize_currency_code,
     supported_currency_codes,
 )
-from app.services.expense_service import create_manual_expense, read_manual_creation_receipt, resolve_expense
+from app.services.expense_service import (
+    create_manual_expense,
+    list_recent_merchants,
+    read_manual_creation_receipt,
+    resolve_expense,
+)
 from app.services.ledger_calendar_service import current_calendar
 from app.services.manual_expense_draft_presenter import manual_creation_ack, manual_draft_scope
-from app.services.recurring_service import get_recurring_item
 from app.services.time_service import now_utc
 from app.tenants import AuthContext
 
@@ -164,6 +174,7 @@ def _manual_expense_context(
             "manual_draft_scope": manual_draft_scope(db, _session_writer_auth(request, selected_id)),
             "manual_draft_result": draft_result,
             "funding_accounts": funding_options(db, _session_writer_auth(request, selected_id)),
+            "recent_merchants": list_recent_merchants(db, selected_id),
             "max_upload_size_bytes": get_settings().max_upload_size_bytes,
             "manual_review_href": (
                 flow_href(
@@ -316,40 +327,13 @@ def web_manual_expense_new(
             selected_id=selected_id,
             form_ledger_id=selected_id,
             form_device_public_id=auth.device_public_id,
-            values=_recurring_commitment_values(db, selected_id, return_context),
+            values={
+                **carried_manual_query_values(request),
+                **recurring_commitment_values(db, selected_id, return_context),
+            },
             return_context=return_context,
         ),
     )
-
-
-def _recurring_commitment_values(
-    db: Session,
-    selected_id: str,
-    return_context: ExpenseReturnContext,
-) -> dict[str, str]:
-    series_id = (return_context.return_recurring_public_id or "").strip()
-    if not series_id:
-        return {}
-    try:
-        item = get_recurring_item(db, tenant_id=selected_id, public_id=series_id)
-    except AppError:
-        return {}
-    values: dict[str, str] = {}
-    if item.merchant_name:
-        values["merchant"] = item.merchant_name
-    raw_currency = (item.home_currency_code or "").strip()
-    if not raw_currency:
-        values["currency_unspecified"] = "1"
-        return values
-    try:
-        currency = normalize_currency_code(raw_currency)
-    except AppError:
-        values["currency_unspecified"] = "1"
-        return values
-    values["currency_code"] = currency
-    if item.baseline_amount_cents is not None:
-        values["amount_major"] = minor_amount_value(item.baseline_amount_cents, currency)
-    return values
 
 
 def _manual_expense_failure(exc: AppError | ValidationError | InvalidOperation) -> tuple[str, int, str]:
@@ -376,6 +360,7 @@ def web_manual_expense_create(
     spent_at: str = Form(default=""),
     note: str = Form(default=""),
     funding_json: str = Form(default="[]"),
+    after_save: str = Form(default=""),
     csrf_token: str = Form(default=""),
     return_context: ExpenseReturnContext = Depends(expense_return_form_context),
     time_fields: dict[str, str] | None = Depends(accounting_time_form_fields),
@@ -435,6 +420,22 @@ def web_manual_expense_create(
             (exc.details or {}).get("expense_id")
             if isinstance(exc, AppError) and exc.error == "manual_create_original_requires_review" else None
         )
+        if wants_inline_manual_continue(request, after_save):
+            review_href = (
+                flow_href(
+                    f"/web/expenses/{review_id}/edit",
+                    ledger_id=selected_id,
+                    **replace(return_context, return_payment_expense_id=str(review_id)).as_kwargs(),
+                )
+                if type(review_id) is int and review_id > 0
+                else None
+            )
+            return manual_continue_error_json(
+                message=message,
+                status_code=status_code,
+                draft_result=draft_result,
+                review_href=review_href,
+            )
         return templates.TemplateResponse(
             request=request,
             name="expense_new.html",
@@ -461,6 +462,20 @@ def web_manual_expense_create(
         )
     if not return_fields:
         return_fields = {"return_to": "pending" if created.status == "pending" else "confirmed"}
+    if after_save == "continue":
+        return manual_continue_success_response(
+            request,
+            db,
+            auth=auth,
+            selected_id=selected_id,
+            created=created,
+            client_ref=client_ref,
+            currency_code=currency_code,
+            merchant=merchant,
+            category=category,
+            category_choice=category_choice,
+            return_fields=return_fields,
+        )
     return _web_redirect(
         f"/web/expenses/{created.id}/edit",
         selected_id,

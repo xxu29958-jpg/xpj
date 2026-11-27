@@ -529,8 +529,20 @@ async function productAction(work) {
   }
 }
 
+function normalizePairingCodeText(raw) {
+  const text = String(raw || "").trim();
+  const linkMatch = /(?:[?#&]pairing=)(\d{8})(?:$|[^\d])/.exec(text);
+  if (linkMatch) return linkMatch[1];
+  const tokenMatch = /(?:^|[^\d])(\d{4}[\s-]?\d{4})(?:$|[^\d])/.exec(text);
+  if (tokenMatch) return tokenMatch[1].replace(/\D/g, "");
+  const digits = text.replace(/\D/g, "");
+  return digits.length <= 8 ? digits : text;
+}
+
 async function pairProduct() {
-  const code = $("pairingCodeInput").value.trim();
+  const input = $("pairingCodeInput");
+  const code = normalizePairingCodeText(input.value);
+  if (/^\d{8}$/.test(code) && input.value !== code) input.value = code;
   if (!/^\d{8}$/.test(code)) {
     setMessage("productError", "请输入 8 位设备绑定码。");
     return;
@@ -569,6 +581,20 @@ document.addEventListener("change", (event) => {
     productSession && $("ledgerSelect").value !== productSession.ledger_id
   );
   renderProduct();
+});
+
+document.addEventListener("input", (event) => {
+  const input = $("pairingCodeInput");
+  if (event.target !== input) return;
+  const normalized = normalizePairingCodeText(input.value);
+  if (normalized !== input.value && /^\d{0,8}$/.test(normalized)) input.value = normalized;
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.target === $("pairingCodeInput") && event.key === "Enter" && !$("pairAction").disabled) {
+    event.preventDefault();
+    void pairProduct();
+  }
 });
 
 async function refresh(refreshDeadlineMs = STATUS_REFRESH_DEADLINE_MS) {

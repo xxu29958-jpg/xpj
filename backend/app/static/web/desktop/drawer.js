@@ -99,9 +99,32 @@
     let backgroundState = [];
     const wideReview = window.matchMedia("(min-width: 80rem)");
     let reviewController = null, continuation = null;
+    const prefetchedFragments = new Map();
     let opening = 0;
     let submitting = false;
     let activeExpenseId = "";
+
+    function fetchFragmentHtml(url) {
+      return fetch(url, { credentials: "same-origin", headers: { "Accept": "text/html" } })
+        .then(function (res) {
+          if (!res.ok) throw Error("fragment_unavailable");
+          return res.text();
+        });
+    }
+
+    function takeFragmentHtml(url) {
+      const cached = prefetchedFragments.get(url);
+      prefetchedFragments.delete(url);
+      return cached ? cached.catch(function () { return fetchFragmentHtml(url); }) : fetchFragmentHtml(url);
+    }
+
+    function prefetchFollowing(row) {
+      const candidate = nextRow(row);
+      const url = candidate && candidate.getAttribute("data-fragment-url");
+      if (!url || prefetchedFragments.has(url)) return;
+      if (prefetchedFragments.size >= 4) prefetchedFragments.clear();
+      prefetchedFragments.set(url, fetchFragmentHtml(url));
+    }
     const batchKey = window.location.pathname + window.location.search;
     const previousBatch = window.history.state?.expenseReviewBatch;
     const batchIds = previousBatch?.key === batchKey ? previousBatch.ids :
@@ -303,9 +326,9 @@
         row.setAttribute("aria-expanded", "true");
         bindFragment();
         focusDrawer();
+        prefetchFollowing(row);
       }
-      fetch(url, { credentials: "same-origin", headers: { "Accept": "text/html" } })
-        .then(function (res) { return res.text(); })
+      takeFragmentHtml(url)
         .then(showFragment)
         .catch(function () {
           if (generation !== opening) return;
@@ -426,6 +449,9 @@
       if (!form || form.getAttribute("data-fetch-bound") === "1") return;
       form.setAttribute("data-fetch-bound", "1");
       reviewController = window.TicketboxExpenseReview?.mount(form, {embedded: true, onAccepted: showAccepted});
+      form.addEventListener("submit", function () {
+        drawer.querySelectorAll("[data-previous-confirmation]").forEach(function (node) { node.remove(); });
+      }, true);
       form.addEventListener("input", function () { form.dataset.edited = "true"; });
       form.addEventListener("submit", function (e) {
         if (e.defaultPrevented) return;
@@ -442,7 +468,47 @@
       });
     }
 
+    function buildInlineConfirmationBanner(receiptHtml, receiptHref) {
+      const parsed = new DOMParser().parseFromString(receiptHtml, "text/html");
+      const receiptNode = parsed.querySelector("[data-expense-confirmation]");
+      const amount = receiptNode?.querySelector(".money-value")?.textContent.trim() || "";
+      const summary = receiptNode?.querySelector(".expense-confirmation-heading p")?.textContent.trim() || "";
+      const banner = document.createElement("aside");
+      banner.className = "product-feedback product-feedback--success";
+      banner.setAttribute("data-expense-confirmation", "");
+      banner.setAttribute("data-previous-confirmation", "");
+      banner.setAttribute("role", "status");
+      const label = document.createElement("span");
+      label.textContent = ["上一张已入账", summary, amount].filter(Boolean).join(" · ") + " ";
+      const link = document.createElement("a");
+      link.className = "product-state-action";
+      link.href = receiptHref;
+      link.textContent = "查看回执";
+      banner.append(label, link);
+      return banner;
+    }
+
+    async function advanceWithVerifiedReceipt(generation, following, receiptHtml, receiptHref) {
+      const nextUrl = following.getAttribute("data-fragment-url");
+      const nextHtml = await takeFragmentHtml(nextUrl);
+      if (generation !== opening) return;
+      await releaseCurrent();
+      if (generation !== opening) return;
+      clearTaskAnchor();
+      currentRow = following;
+      activeExpenseId = following.closest(".exp-row")?.dataset.expenseId || following.dataset.expenseId;
+      drawer.innerHTML = nextHtml;
+      drawer.prepend(buildInlineConfirmationBanner(receiptHtml, receiptHref));
+      drawer.inert = false;
+      markCurrent(following);
+      following.setAttribute("aria-expanded", "true");
+      bindFragment();
+      focusDrawer();
+      prefetchFollowing(following);
+    }
+
     async function showAccepted({next, values}) {
+      prefetchedFragments.clear();
       if (values.command_action === "reject") {
         await releaseCurrent(); clearTaskAnchor(); window.location.assign(next.href); return;
       }
@@ -451,14 +517,23 @@
       const following = confirmation ? removeCurrentRow() : null;
       const url = new URL(next); url.searchParams.set("fragment", "1");
       try {
+        const followingPromise = following?.getAttribute("data-fragment-url")
+          ? takeFragmentHtml(following.getAttribute("data-fragment-url")).catch(() => null)
+          : Promise.resolve(null);
         const response = await fetch(url, {credentials: "same-origin", headers: {Accept: "text/html"}});
         if (!response.ok) throw Error("accepted_view_unavailable");
         const html = await response.text();
         if (generation !== opening) return;
-        // A recovered save may now belong to a confirmed bill. Its current
-        // read-only detail remains the native consumer, not another edit form.
         if (!confirmation && !new DOMParser().parseFromString(html, "text/html").querySelector("[data-drawer-form]")) {
           window.location.assign(next.href); return;
+        }
+        if (confirmation && following) {
+          const preloadedNext = await followingPromise;
+          if (preloadedNext !== null) {
+            prefetchedFragments.set(following.getAttribute("data-fragment-url"), Promise.resolve(preloadedNext));
+            await advanceWithVerifiedReceipt(generation, following, html, next.href);
+            return;
+          }
         }
         await releaseCurrent();
         if (generation !== opening) return;
@@ -475,11 +550,6 @@
         const note = drawer.querySelector("[data-confirmation-next-note]");
         note.hidden = false; note.textContent = "这张已入账，接着核对下一张。";
         drawer.querySelector("[data-confirmation-finish]").classList.replace("product-button--primary", "product-button--quiet");
-        continuation = window.setTimeout(() => {
-          if (generation === opening) openRow(following);
-        }, 1500);
-        const receipt = drawer.querySelector("[data-expense-confirmation]");
-        for (const event of ["pointerdown", "keydown"]) receipt.addEventListener(event, () => window.clearTimeout(continuation));
       } catch (_) {
         if (generation !== opening) return;
         releaseCurrent(); clearTaskAnchor();

@@ -42,6 +42,7 @@ from app.routes.web_common import (
 )
 from app.services.category_service import list_ledger_category_options
 from app.services.expense_service import get_expense, list_pending
+from app.services.expense_service._ocr_facts import has_proven_no_diff_ocr_version_chain
 from app.services.ledger_calendar_service import calendar_revision
 from app.services.manual_expense_draft_presenter import manual_draft_ack
 from app.services.receipt_item_service import list_expense_items
@@ -275,7 +276,19 @@ def web_edit_context(
     ctx.update(_recognition_context(db, request, selected_id, expense))
     project_manual_fx_edit_views(expense_view, current_expense_view, form_values)
     if form_values and not conflict and form_values.get("expected_row_version"):
-        expense_view["row_version"] = form_values["expected_row_version"]
+        raw_expected = form_values["expected_row_version"]
+        if (
+            raw_expected.isdigit()
+            and has_proven_no_diff_ocr_version_chain(
+                db,
+                expense,
+                from_row_version=int(raw_expected),
+                to_row_version=expense.row_version,
+            )
+        ):
+            expense_view["row_version"] = expense.row_version
+        else:
+            expense_view["row_version"] = raw_expected
     ctx["expense"] = expense_view
     ctx.update(funding_form_context(db, request, selected_id, form_values))
     ctx["expense_review_row_version"] = expense.row_version

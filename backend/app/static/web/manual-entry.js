@@ -6,11 +6,15 @@
   const drafts = window.TicketboxManualDrafts;
   const fields = form.querySelector("[data-manual-edit-fields]");
   const submit = form.querySelector("[data-manual-submit]");
+  const rawContinue = form.querySelector("[data-manual-next-entry]");
+  const continueSubmit = rawContinue?.tagName === "BUTTON" ? rawContinue : null;
   const status = form.querySelector("[data-manual-draft-status]");
   const result = form.querySelector("[data-manual-result]");
   const options = form.querySelector("[data-manual-options]");
   const actions = document.querySelector("[data-manual-draft-actions]");
   const shelf = document.querySelector("[data-manual-draft-shelf]");
+  const errorBox = document.querySelector("[data-manual-error]");
+  const savedBanner = document.querySelector("[data-manual-saved-banner]");
   const controls = drafts.fields.map(name => form.elements.namedItem(name)).filter(Boolean);
   const omitted = new Set();
   const categoryIntent = form.elements.namedItem("category_choice");
@@ -23,6 +27,7 @@
   let phase = "editing";
   let held = false;
   let release = null;
+  let lockWaiter = null;
   let epoch = 0;
   let retained = false;
   let posting = false;
@@ -39,6 +44,24 @@
     form.dataset.manualDraftState = state;
   }
 
+  function showInlineError(message) {
+    if (!errorBox) return;
+    errorBox.textContent = message || "";
+    errorBox.hidden = !message;
+  }
+
+  function showSavedBanner(summaryText, detailHref) {
+    if (!savedBanner) return;
+    const textNode = savedBanner.querySelector("[data-manual-saved-text]");
+    const linkNode = savedBanner.querySelector("[data-manual-saved-link]");
+    if (textNode) textNode.textContent = summaryText;
+    if (linkNode) {
+      linkNode.hidden = !detailHref;
+      if (detailHref) linkNode.href = detailHref;
+    }
+    savedBanner.hidden = false;
+  }
+
   function values() {
     return Object.fromEntries(controls.filter(control => !omitted.has(control.name) &&
       (control.name !== "category_choice" || control.value))
@@ -46,6 +69,12 @@
   }
 
   const nativeValues = values();
+
+  function syncCategoryButtons(categoryValue) {
+    form.querySelectorAll?.("[data-category-pick]")?.forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.categoryPick === categoryValue));
+    });
+  }
 
   function showSummaries() {
     form.querySelectorAll("[data-manual-value]").forEach(output => {
@@ -70,13 +99,21 @@
     });
     if (saved.note) options.open = true;
     if (categoryOneOff) categoryOneOff.checked = saved.category_choice === "one_off";
+    syncCategoryButtons(saved.category || "");
     showSummaries();
     form.dispatchEvent(new CustomEvent("ticketbox:manual-restored"));
   }
 
+  function syncContinueAvailability() {
+    if (!continueSubmit) return;
+    const hasOriginalFile = Boolean(form.elements.namedItem("original_file")?.value);
+    continueSubmit.hidden = phase !== "editing";
+    continueSubmit.disabled = phase !== "editing" || posting || selecting || selectionFailed || hasOriginalFile;
+  }
+
   function readOnly(value) {
     if (categoryOneOff) categoryOneOff.disabled = value;
-    form.querySelectorAll("[data-funding-editor] button, [data-funding-editor] select, [data-funding-editor] input:not([name])")
+    form.querySelectorAll("[data-funding-editor] button, [data-funding-editor] select, [data-funding-editor] input:not([name]), [data-recent-merchant]")
       .forEach(input => { input.disabled = value; });
     controls.forEach(control => {
       if (control.tagName === "SELECT") control.disabled = value || omitted.has(control.name);
@@ -86,6 +123,7 @@
       file.disabled = removeFile.disabled = value || selecting;
       removeFile.hidden = !form.elements.namedItem("original_file").value;
     }
+    syncContinueAvailability();
   }
 
   function blocked(message) {
@@ -93,29 +131,33 @@
     fields.disabled = false;
     readOnly(true);
     submit.disabled = true;
+    syncContinueAvailability();
     actions.hidden = false;
     notice(message, "blocked");
+  }
+
+  function resultLookupHref(record) {
+    const href = new URL(draftHref(record), window.location.href);
+    window.history.replaceState(null, "", href);
+    href.pathname += "/result";
+    href.hash = "";
+    href.searchParams.set("client_ref", record.clientRef);
+    href.searchParams.set("draft_scope", JSON.stringify(record.scope));
+    return href.href;
   }
 
   function showPhase(record) {
     const restored = !!record;
     form.dataset.manualDraftRestored = String(restored);
     result.hidden = !restored;
-    if (record) {
-      const href = new URL(draftHref(record), window.location.href);
-      window.history.replaceState(null, "", href);
-      href.pathname += "/result";
-      href.hash = "";
-      href.searchParams.set("client_ref", record.clientRef);
-      href.searchParams.set("draft_scope", JSON.stringify(record.scope));
-      result.href = href.href;
-    }
+    if (record) result.href = resultLookupHref(record);
     const heading = document.querySelector("[data-manual-heading]");
     if (heading) heading.textContent = restored ? "上次的记录还在" : "记一笔";
     fields.disabled = false;
     readOnly(phase !== "editing");
     submit.disabled = phase === "blocked" || selecting || selectionFailed;
     submit.textContent = phase === "submitted" ? "继续原提交" : "记下这笔支出";
+    syncContinueAvailability();
     actions.hidden = phase === "editing";
     if (phase === "submitted") {
       notice("还未确认保存结果。可以先查看结果；继续提交仍是原来这一笔。", "submitted");
@@ -208,6 +250,49 @@
     return match ? match[1] : null;
   }
 
+  function freshClientRef() {
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID().replaceAll("-", "");
+    return nativeRef;
+  }
+
+  async function reconcileSubmittedDraft(record, turn) {
+    if (typeof window.fetch !== "function" || typeof window.DOMParser !== "function") return;
+    if (!record || record.phase !== "submitted" || record.values.original_file) return;
+    try {
+      const response = await window.fetch(resultLookupHref(record), {
+        credentials: "same-origin",
+        headers: {Accept: "text/html"},
+      });
+      if (!response.ok || turn !== epoch) return;
+      const doc = new window.DOMParser().parseFromString(await response.text(), "text/html");
+      const ackNode = doc.querySelector("[data-manual-draft-ack]");
+      if (!ackNode) return;
+      const ack = JSON.parse(ackNode.getAttribute("data-manual-draft-ack") || "null");
+      if (!ack || ack.clientRef !== record.clientRef || !drafts.matches(ack.scope, scope)) return;
+      if (!drafts.acknowledge(ack)) return;
+      const detailHref = doc.querySelector(".inbox-state-row[href*='/web/expenses/']")?.getAttribute("href") || "";
+      const amountLabel = doc.querySelector(".money-value")?.textContent.trim() || record.values.amount_major;
+      renderShelf();
+      showSavedBanner("已自动找回上一笔保存结果 · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "), detailHref);
+      const cleanValues = {...nativeValues, amount_major: "", note: "", original_file: ""};
+      showValues(cleanValues);
+      retained = false;
+      const nextRef = freshClientRef();
+      const baseUrl = new URL(window.location.href);
+      baseUrl.hash = "";
+      window.history.replaceState(null, "", baseUrl);
+      activate(nextRef, false);
+    } catch (_) { /* Read-only reconciliation is opportunistic; keep immutable submitted state on failure. */ }
+  }
+
+  function waitForLockRelease(ref, mustExist, turn) {
+    if (typeof window.AbortController !== "function") return;
+    lockWaiter = new window.AbortController();
+    window.navigator.locks.request(drafts.key(ref), {signal: lockWaiter.signal}, function () {
+      if (turn === epoch) window.setTimeout(() => { if (turn === epoch) activate(ref, mustExist); }, 0);
+    }).catch(function () {});
+  }
+
   function showOriginal() {
     const metadata = form.elements.namedItem("original_file")?.value;
     if (!original) {
@@ -217,12 +302,14 @@
     const ref = currentRef, turn = epoch;
     original.querySelector("[data-manual-original-label]").textContent = metadata ? "已保留所选图片" : "没有小票也可以记账";
     original.open = !!metadata;
+    syncContinueAvailability();
     void preview.show(async () => {
       try { return await window.TicketboxManualOriginal.read(scope, ref, metadata); }
       catch (error) {
         if (turn === epoch) {
           selectionFailed = true;
           submit.disabled = true;
+          syncContinueAvailability();
           notice("所选原文件暂时无法读取。原稿仍保留，请恢复浏览器存储，或重新选择图片。", "storage-error");
         }
         throw error;
@@ -257,12 +344,14 @@
         selecting = false;
         readOnly(phase !== "editing");
         submit.disabled = selectionFailed || phase === "blocked";
+        syncContinueAvailability();
       }
     }
   }
 
   function activate(ref, mustExist) {
     const turn = ++epoch;
+    if (lockWaiter) { lockWaiter.abort(); lockWaiter = null; }
     if (release) release();
     held = false;
     release = null;
@@ -272,6 +361,7 @@
     result.hidden = true;
     fields.disabled = true;
     submit.disabled = true;
+    syncContinueAvailability();
     notice("正在打开草稿…", "opening");
     window.navigator.locks.request(drafts.key(ref), {ifAvailable: true}, function (lock) {
       if (turn !== epoch) return;
@@ -279,6 +369,7 @@
         fields.disabled = true;
         actions.hidden = false;
         notice("这一笔正在另一个标签页编辑。请回到那个页面，或另记一笔。", "locked");
+        waitForLockRelease(ref, mustExist, turn);
         return;
       }
       held = true;
@@ -297,8 +388,6 @@
         }
       } else {
         phase = record ? record.phase : "editing";
-        // A fresh native GET has re-admitted the current writer. A previously
-        // refused command may be retried unchanged, never edited into a new one.
         if (phase === "blocked" && !nativeResult) phase = "submitted";
         if (ref === nativeRef && nativeResult === "rejected") {
           const rejectedValues = {...nativeValues, original_file: record?.values.original_file};
@@ -311,12 +400,11 @@
         }
         if (ref === nativeRef && nativeResult === "blocked") {
           phase = "blocked";
-          // A native rejected POST can carry an old Device/ledger with no local
-          // record. Do not manufacture a current-binding draft from that body.
           if (record) drafts.save(scope, ref, phase, record.values);
         }
         showPhase(record);
         showOriginal();
+        if (phase === "submitted" && record) void reconcileSubmittedDraft(record, turn);
       }
       nativeResult = "";
       return new Promise(resolve => { release = resolve; });
@@ -325,6 +413,125 @@
       held = false;
       blocked("浏览器草稿暂时无法读取，原有内容未被覆盖。请保留此页，检查浏览器存储后再试。");
     });
+  }
+
+  function carriedFundingJson(previousFundingRaw, updatedAccounts, nextCurrency) {
+    try {
+      const parsed = JSON.parse(previousFundingRaw || "[]");
+      if (!Array.isArray(parsed) || parsed.length !== 1) return "[]";
+      const prev = parsed[0];
+      const live = (updatedAccounts || []).find(a => a.public_id === prev.account_public_id && !a.archived && a.credit_kind !== "one_off");
+      if (!live) return "[]";
+      const componentId = window.crypto?.randomUUID ? window.crypto.randomUUID() : prev.component_id;
+      return JSON.stringify([{
+        component_id: componentId,
+        account_public_id: live.public_id,
+        account_row_version: live.row_version,
+        account_currency: live.currency_code,
+        account_name: live.name,
+        expense_currency: nextCurrency,
+        expense_amount: "",
+        account_amount: "",
+      }]);
+    } catch (_) {
+      return "[]";
+    }
+  }
+
+  function updateRecentMerchantChips(recentItems) {
+    const container = form.querySelector("[data-recent-merchants]");
+    if (!container || !Array.isArray(recentItems)) return;
+    container.replaceChildren();
+    recentItems.forEach(item => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "category-choice";
+      btn.dataset.recentMerchant = item.merchant;
+      btn.dataset.recentCategory = item.category;
+      btn.textContent = item.merchant;
+      container.appendChild(btn);
+    });
+    container.hidden = recentItems.length === 0;
+  }
+
+  async function submitAndContinue() {
+    const turn = epoch;
+    const submittedSnapshot = values();
+    persist("submitted");
+    phase = "submitted";
+    posting = true;
+    showInlineError("");
+    readOnly(true);
+    controls.forEach(control => {
+      if (control.tagName === "SELECT") control.disabled = omitted.has(control.name);
+    });
+    const body = new window.FormData(form);
+    body.set("after_save", "continue");
+    readOnly(true);
+    submit.disabled = true;
+    notice("正在保存这笔支出…", "submitting");
+    try {
+      const response = await window.fetch(form.action, {
+        method: "POST",
+        body,
+        credentials: "same-origin",
+        headers: {"X-Ticketbox-Manual-Continue": "1", Accept: "application/json"},
+      });
+      const payload = await response.json();
+      if (turn !== epoch) return;
+      if (!response.ok) {
+        posting = false;
+        if (payload.draft_result === "rejected") {
+          drafts.save(scope, currentRef, "editing", submittedSnapshot, "rejected");
+          phase = "editing";
+          showValues(submittedSnapshot);
+          showPhase(drafts.read(currentRef));
+          showInlineError(payload.error || "请检查输入后重试。");
+        } else {
+          showInlineError(payload.error || "");
+          blocked(payload.error || "这份草稿暂不能提交，输入仍在。");
+        }
+        return;
+      }
+      if (!payload.ack || payload.ack.clientRef !== currentRef || !drafts.matches(payload.ack.scope, scope)) {
+        posting = false;
+        showPhase(drafts.read(currentRef));
+        return;
+      }
+      const fundingEditor = form.querySelector("[data-funding-editor]");
+      if (fundingEditor && Array.isArray(payload.funding_accounts)) {
+        fundingEditor.dataset.accounts = JSON.stringify(payload.funding_accounts);
+        form.dispatchEvent(new CustomEvent("ticketbox:funding-accounts-updated"));
+      }
+      updateRecentMerchantChips(payload.recent_merchants);
+      drafts.acknowledge(payload.ack);
+      renderShelf();
+      const nextCategory = submittedSnapshot.category_choice === "one_off" ? "其他" : (submittedSnapshot.category || "其他");
+      const nextValues = {
+        ...submittedSnapshot,
+        amount_major: "",
+        note: "",
+        original_file: "",
+        category: nextCategory,
+        category_choice: submittedSnapshot.category_choice === "one_off" ? "" : (submittedSnapshot.category_choice || ""),
+        spent_at: payload.spent_at || submittedSnapshot.spent_at,
+        funding_json: carriedFundingJson(submittedSnapshot.funding_json, payload.funding_accounts, submittedSnapshot.currency_code),
+      };
+      if (nextValues.user_local_date !== undefined && payload.user_local_date) nextValues.user_local_date = payload.user_local_date;
+      if (nextValues.accounting_date !== undefined) nextValues.accounting_date = "";
+      showSavedBanner("已记下 " + payload.saved_summary + "，继续记下一笔", payload.detail_href);
+      showValues(nextValues);
+      retained = false;
+      const baseUrl = new URL(window.location.href);
+      baseUrl.hash = "";
+      window.history.replaceState(null, "", baseUrl);
+      activate(payload.next_client_ref || freshClientRef(), false);
+      window.setTimeout(() => { form.elements.namedItem("amount_major")?.focus(); }, 0);
+    } catch (_) {
+      if (turn !== epoch) return;
+      posting = false;
+      showPhase(drafts.read(currentRef));
+    }
   }
 
   form.addEventListener("invalid", function (event) {
@@ -348,6 +555,31 @@
     return;
   }
 
+  form.addEventListener("click", function (event) {
+    const chip = event.target.closest?.("[data-recent-merchant]");
+    if (!chip || !held || phase !== "editing" || selecting || selectionFailed) return;
+    const merchantInput = form.elements.namedItem("merchant");
+    const categoryInput = form.elements.namedItem("category");
+    if (!merchantInput || merchantInput.readOnly) return;
+    merchantInput.value = chip.dataset.recentMerchant || "";
+    if (categoryInput && !categoryInput.readOnly && chip.dataset.recentCategory) {
+      categoryInput.value = chip.dataset.recentCategory;
+      syncCategoryButtons(categoryInput.value);
+      if (categoryIntent) {
+        categoryIntent.value = categoryOneOff?.checked ? "one_off" : "manual";
+        categoryIntent.disabled = false;
+        omitted.delete("category_choice");
+      }
+    }
+    showSummaries();
+    try {
+      persist("editing");
+      notice("已填入常用商家与分类，尚未提交。", "editing");
+    } catch (_) {
+      notice("最新输入未能保留。请勿关闭此页；浏览器存储恢复后可继续提交。", "storage-error");
+    }
+  });
+
   form.addEventListener("input", function (event) {
     if ((event.isTrusted || event.ticketboxUserPick) && phase === "editing" && categoryIntent &&
         (event.target.name === "category" || event.target === categoryOneOff)) {
@@ -370,7 +602,14 @@
       event.preventDefault();
       return;
     }
+    const wantsContinue = phase === "editing" && continueSubmit && event.submitter === continueSubmit &&
+      typeof window.fetch === "function" && typeof window.FormData === "function";
     try {
+      if (wantsContinue) {
+        event.preventDefault();
+        void submitAndContinue();
+        return;
+      }
       if (phase === "submitted") {
         const record = drafts.read(currentRef);
         if (!record || !drafts.matches(record.scope, scope)) throw Error("draft_missing");
@@ -380,8 +619,6 @@
       phase = "submitted";
       posting = true;
       readOnly(true);
-      // Disabled selects are omitted from a native POST; keep the fixed currency
-      // successful while the document leaves. No fetch or automatic retry.
       controls.forEach(control => {
         if (control.tagName === "SELECT") control.disabled = omitted.has(control.name);
       });
@@ -395,6 +632,7 @@
 
   window.addEventListener("pagehide", function () {
     ++epoch;
+    if (lockWaiter) { lockWaiter.abort(); lockWaiter = null; }
     held = false;
     fields.disabled = true;
     submit.disabled = true;

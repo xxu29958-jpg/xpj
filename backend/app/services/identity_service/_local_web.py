@@ -110,7 +110,11 @@ def resolve_installation_web_account_id(db: Session) -> int:
     return account.id
 
 
-def preview_installation_web_identity(db: Session) -> LocalWebIdentityPreview:
+def preview_installation_web_identity(
+    db: Session,
+    *,
+    preferred_ledger_id: str | None = None,
+) -> LocalWebIdentityPreview:
     """Resolve the one installation Account and its current live memberships."""
 
     claim, account = _installation_identity(db)
@@ -140,7 +144,11 @@ def preview_installation_web_identity(db: Session) -> LocalWebIdentityPreview:
             "本机身份当前没有可访问的账本，请先完成身份修复。",
             status_code=409,
         )
+    preferred = (preferred_ledger_id or "").strip()
     selected = next(
+        (ledger.ledger_id for ledger in ledgers if ledger.ledger_id == preferred),
+        None,
+    ) or next(
         (ledger.ledger_id for ledger in ledgers if ledger.is_installation_default),
         ledgers[0].ledger_id,
     )

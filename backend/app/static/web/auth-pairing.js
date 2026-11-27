@@ -1,5 +1,14 @@
 (function () {
     "use strict";
+    function extractPairingCode(raw) {
+        var text = String(raw || "").trim();
+        var link = /(?:[?#&]pairing=)([0-9]{8})(?:$|[^0-9])/.exec(text);
+        if (link) return link[1];
+        var grouped = /(?:^|[^0-9])([0-9]{4}[\s-]?[0-9]{4})(?:$|[^0-9])/.exec(text);
+        if (grouped) return grouped[1].replace(/\D/g, "");
+        var digits = text.replace(/\D/g, "");
+        return digits.length <= 8 ? digits : text;
+    }
     function readPairing() {
         var code = new URLSearchParams(window.location.hash.slice(1)).get("pairing");
         if (code === null) return;
@@ -15,6 +24,16 @@
     }
     window.addEventListener("hashchange", readPairing);
     readPairing();
+
+    var codeInput = document.querySelector("[name=pairing_code]");
+    if (codeInput) {
+        codeInput.addEventListener("input", function () {
+            var normalized = extractPairingCode(codeInput.value);
+            if (normalized !== codeInput.value && /^[0-9]{0,8}$/.test(normalized)) {
+                codeInput.value = normalized;
+            }
+        });
+    }
 
     var form = document.querySelector("form[action='/web/auth/login']");
     var errorBox = document.querySelector("[data-pairing-error]");

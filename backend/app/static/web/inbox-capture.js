@@ -48,7 +48,7 @@
     submit.hidden = onlineOnly && !ready.length && !accepted;
     submit.disabled = closedTask || sending || preparing || (!ready.length && !accepted);
     submit.textContent = sending ? "正在上传…" : preparing ? "正在保留原图…" : ready.length ? (attempted ? "继续上传 " : "上传 ") + ready.length + " 张小票" :
-      accepted ? "返回收件箱核对" : "上传小票";
+      accepted ? (accepted === 1 ? "立即核对这张小票" : "立即核对本批小票") : "上传小票";
     picker.disabled = closedTask || sending;
     if (onlineOnly) status.textContent = "浏览器不能保留这些原图。请逐张在线上传，离开会失去尚未上传的选择。";
     form.querySelector(".file-picker").hidden = attempted;
@@ -177,6 +177,19 @@
     if (sending) return;
     const ready = items.filter(item => !item.result && item.controller?.state().ready && !item.controller.state().onlineOnly);
     if (!ready.length) {
+      const firstAccepted = items.find(item => item.result?.receipt?.id);
+      if (firstAccepted) {
+        const targetId = firstAccepted.result.receipt.id;
+        const row = document.querySelector('.exp-row[data-expense-id="' + targetId + '"] .exp-row-detail[data-fragment-url]');
+        if (row && window.TicketboxWeb?.drawerApi) {
+          const panel = form.closest("details.inbox-capture-panel");
+          if (panel) panel.open = false;
+          window.TicketboxWeb.drawerApi.open(row);
+          return;
+        }
+        window.location.assign("/web/expenses/" + encodeURIComponent(targetId) + "/edit?ledger_id=" + encodeURIComponent(scope.ledgerId) + "&return_to=pending");
+        return;
+      }
       if (items.some(item => item.result)) window.location.assign("/web/pending?ledger_id=" + encodeURIComponent(scope.ledgerId));
       return;
     }

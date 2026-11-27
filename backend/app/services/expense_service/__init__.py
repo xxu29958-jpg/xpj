@@ -48,6 +48,7 @@ from app.services.expense_service._query import (
     list_confirmed,
     list_expenses_by_ids,
     list_pending,
+    list_recent_merchants,
     resolve_expense,
     resolve_expense_for_mutation,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "list_duplicate_expenses",
     "list_expenses_by_ids",
     "list_pending",
+    "list_recent_merchants",
     "mark_expense_not_duplicate",
     "recognize_expense_text",
     "reject_expense",

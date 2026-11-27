@@ -17,7 +17,7 @@
   <input type="hidden" name="next" value="{{ next_url }}">
   <label class="product-field" for="pairing_code">
     <span>连接码</span>
-    <input class="product-input" id="pairing_code" name="pairing_code" type="text" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="输入 8 位连接码" autofocus required>
+    <input class="product-input" id="pairing_code" name="pairing_code" type="text" inputmode="numeric" pattern="[0-9]{8}" maxlength="256" placeholder="输入 8 位连接码" autofocus required>
     <span class="hint">连接码只授权这台设备；不要把家庭邀请码填在这里。</span>
   </label>
   <label class="product-field" for="device_name">

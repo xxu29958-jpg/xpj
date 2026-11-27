@@ -194,4 +194,16 @@
         maintenance.addEventListener("input", showCleanupConfirmation);
         showCleanupConfirmation();
     }
+
+    document.querySelectorAll("[data-copy-server-url], [data-copy-pairing-code], [data-copy-pairing-handoff]").forEach(function (button) {
+        button.addEventListener("click", async function () {
+            var value = button.dataset.copyServerUrl || button.dataset.copyPairingCode || button.dataset.copyPairingHandoff || "";
+            try {
+                await navigator.clipboard.writeText(value);
+                button.textContent = "已复制";
+            } catch (_) {
+                button.textContent = "请手动复制";
+            }
+        });
+    });
 })();

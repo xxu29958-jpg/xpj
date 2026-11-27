@@ -172,7 +172,7 @@ def _serve_web_unavailable(handler: _Handler, error: ProductDataError) -> None:
     if (
         error.error == "product_principal_required"
         and handler.command == "GET"
-        and urllib.parse.urlsplit(handler.path).path in {"/web", "/web/"}
+        and urllib.parse.urlsplit(handler.path).path in {"/web", "/web/", "/web/pending"}
     ):
         handler.send_response(302)
         handler.send_header("Location", "/")

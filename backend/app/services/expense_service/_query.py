@@ -39,6 +39,7 @@ __all__ = [
     "list_confirmed",
     "list_expenses_by_ids",
     "list_pending",
+    "list_recent_merchants",
     "resolve_expense",
     "resolve_expense_for_mutation",
 ]
@@ -113,6 +114,36 @@ def list_pending(db: Session, tenant_id: str) -> list[Expense]:
             .order_by(Expense.created_at.desc(), Expense.id.desc())
         )
     )
+
+
+def list_recent_merchants(
+    db: Session, tenant_id: str, *, limit: int = 8
+) -> list[dict[str, str]]:
+    rows = db.execute(
+        ledger_scoped_select(Expense, tenant_id)
+        .with_only_columns(Expense.merchant, Expense.category)
+        .where(Expense.status == "confirmed", Expense.merchant.is_not(None))
+        .order_by(
+            func.coalesce(
+                Expense.expense_time, Expense.confirmed_at, Expense.created_at
+            ).desc(),
+            Expense.id.desc(),
+        )
+        .limit(max(limit * 8, 40))
+    ).all()
+    seen: set[str] = set()
+    recent: list[dict[str, str]] = []
+    for raw_merchant, raw_category in rows:
+        merchant = (raw_merchant or "").strip()
+        if not merchant or merchant in seen:
+            continue
+        seen.add(merchant)
+        recent.append(
+            {"merchant": merchant, "category": (raw_category or "").strip() or "其他"}
+        )
+        if len(recent) >= limit:
+            break
+    return recent
 
 
 def list_expenses_by_ids(

@@ -23,6 +23,7 @@ from app.services.expense_service._field_mutation import apply_expense_fields_to
 from app.services.expense_service._helpers import (
     _ensure_pending_expense_can_confirm,
 )
+from app.services.expense_service._ocr_facts import has_proven_no_diff_ocr_version_chain
 from app.services.expense_service._query import get_expense, resolve_expense
 from app.services.expense_split_service import validate_current_expense_split_allocation
 from app.services.optimistic_concurrency import claim_row_with_token
@@ -81,6 +82,25 @@ def _claim_expense_for_update(
             raise AppError("expense_not_found", status_code=404)
         if current.status == "confirmed":
             raise AppError("expense_correction_required", status_code=409)
+        if has_proven_no_diff_ocr_version_chain(
+            db,
+            current,
+            from_row_version=expected_row_version,
+            to_row_version=current.row_version,
+        ):
+            rebased = claim_row_with_token(
+                db,
+                Expense,
+                pk_id=expense_id,
+                tenant_id=tenant_id,
+                expected_row_version=current.row_version,
+                set_values={"updated_at": claimed_at},
+                extra_where=(Expense.status == "pending",),
+                synchronize_session=False,
+            )
+            if rebased == 1:
+                db.expire_all()
+                return get_expense(db, expense_id, tenant_id)
         raise AppError("state_conflict", status_code=409)
     db.expire_all()
     return get_expense(db, expense_id, tenant_id)
@@ -185,6 +205,25 @@ def _claim_pending_confirmation(
         return latest, False
     if latest.status == "pending":
         _ensure_pending_expense_can_confirm(latest)
+        if has_proven_no_diff_ocr_version_chain(
+            db,
+            latest,
+            from_row_version=expected_row_version,
+            to_row_version=latest.row_version,
+        ):
+            rebased = claim_row_with_token(
+                db,
+                Expense,
+                pk_id=expense_id,
+                tenant_id=tenant_id,
+                expected_row_version=latest.row_version,
+                set_values={"status": "confirmed", "confirmed_at": now, "updated_at": now},
+                extra_where=(Expense.status == "pending", Expense.amount_cents.is_not(None)),
+                synchronize_session=False,
+            )
+            if rebased == 1:
+                db.expire_all()
+                return get_expense(db, expense_id, tenant_id), True
         raise AppError("state_conflict", status_code=409)
     raise AppError("expense_not_found", status_code=404)
 

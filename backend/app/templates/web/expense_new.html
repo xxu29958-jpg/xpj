@@ -23,7 +23,11 @@
 </header>
 
 <section>
-  {% if form_error %}<div class="product-feedback product-feedback--danger" role="alert">{{ form_error }}</div>{% endif %}
+  <div class="product-feedback product-feedback--danger" role="alert" data-manual-error{% if not form_error %} hidden{% endif %}>{{ form_error or '' }}</div>
+  <div class="product-feedback product-feedback--success" role="status" data-manual-saved-banner hidden>
+    <span data-manual-saved-text></span>
+    <a class="product-state-action" data-manual-saved-link href="#">查看上一笔</a>
+  </div>
   {% if manual_review_href %}<p><a class="product-state-action" href="{{ manual_review_href }}">核对这笔已有账单</a></p>{% endif %}
   <form class="manual-expense-form" method="post" action="/web/expenses/new" aria-label="手动记账表单"
         data-manual-draft-scope="{{ manual_draft_scope | tojson | forceescape }}"
@@ -61,6 +65,10 @@
       <div class="product-field">
         <label for="manual-expense-merchant">商家（可选）</label>
         <input id="manual-expense-merchant" class="product-input" name="merchant" type="text" maxlength="255" placeholder="比如：社区超市" value="{{ values.merchant or '' }}">
+        {% set recent_items = recent_merchants|default([]) %}
+        <div class="category-choices" data-recent-merchants role="group" aria-label="常用商家"{% if not recent_items %} hidden{% endif %}>
+          {% for item in recent_items %}<button type="button" class="category-choice" data-recent-merchant="{{ item.merchant }}" data-recent-category="{{ item.category }}">{{ item.merchant }}</button>{% endfor %}
+        </div>
       </div>
       <div class="product-field">
         <label for="manual-expense-category">分类</label>
@@ -119,6 +127,7 @@
     <a class="product-button product-button--quiet" data-manual-result hidden>查看保存结果 <span aria-hidden="true">→</span></a>
     <div class="product-page-actions">
       <button class="product-button product-button--primary" type="submit" data-manual-submit{% if manual_draft_result == 'blocked' %} disabled{% endif %}>记下这笔支出</button>
+      <button class="product-button" type="submit" name="after_save" value="continue" data-manual-submit-continue data-manual-next-entry{% if manual_draft_result == 'blocked' %} disabled{% endif %}>记下，再记一笔</button>
     </div>
     <noscript><p class="manual-draft-status">此浏览器未开启草稿保留，离开前请先完成记账或复制输入。</p></noscript>
   </form>

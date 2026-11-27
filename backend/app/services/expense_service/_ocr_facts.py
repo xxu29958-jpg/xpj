@@ -48,7 +48,11 @@ def _has_non_ocr_expense_changes(db: Session, expense: Expense) -> bool:
     return has_human_learning is not None
 
 
-def _ocr_task_completed_version_step(task: BackgroundTask) -> int | None:
+def _ocr_task_completed_version_step(
+    task: BackgroundTask,
+    *,
+    allowed_outcomes: frozenset[str] = frozenset({"updated", "no_result"}),
+) -> int | None:
     try:
         payload = json.loads(task.input_payload_json or "{}")
         summary = json.loads(task.result_summary_json or "{}")
@@ -61,10 +65,51 @@ def _ocr_task_completed_version_step(task: BackgroundTask) -> int | None:
         isinstance(expected_ver, int)
         and isinstance(result_ver, int)
         and result_ver == expected_ver + 1
-        and outcome in {"updated", "no_result"}
+        and outcome in allowed_outcomes
     ):
         return expected_ver
     return None
+
+
+def has_proven_no_diff_ocr_version_chain(
+    db: Session,
+    expense: Expense,
+    *,
+    from_row_version: int,
+    to_row_version: int,
+) -> bool:
+    """True when every version step in [from_row_version, to_row_version) is a no_result OCR task."""
+    if (expense.source or "") == "手动记账" or expense.id is None:
+        return False
+    if (
+        from_row_version < 1
+        or to_row_version <= from_row_version
+        or expense.row_version != to_row_version
+    ):
+        return False
+    if _has_non_ocr_expense_changes(db, expense):
+        return False
+    tasks = db.scalars(
+        select(BackgroundTask).where(
+            BackgroundTask.tenant_id == expense.tenant_id,
+            BackgroundTask.source_expense_id == expense.id,
+            BackgroundTask.task_type.in_(OCR_TASK_TYPES),
+            BackgroundTask.status == "completed",
+            BackgroundTask.input_payload_json.is_not(None),
+            BackgroundTask.result_summary_json.is_not(None),
+        )
+    )
+    no_diff_steps = {
+        step
+        for task in tasks
+        if (
+            step := _ocr_task_completed_version_step(
+                task, allowed_outcomes=frozenset({"no_result"})
+            )
+        )
+        is not None
+    }
+    return all(version in no_diff_steps for version in range(from_row_version, to_row_version))
 
 
 def has_proven_ocr_only_version_chain(

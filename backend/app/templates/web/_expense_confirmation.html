@@ -20,8 +20,9 @@
   </a>
   <p class="product-feedback product-feedback--success" data-confirmation-next-note hidden role="status"></p>
   <div class="expense-confirmation-actions">
+    {% if next_pending_href %}<a class="product-button product-button--primary" href="{{ next_pending_href }}" data-confirmation-next-link>继续核对下一张</a>{% endif %}
     <button class="product-button product-button--primary" type="button" data-confirmation-next hidden>继续核对下一张</button>
-    <a class="product-button product-button--primary" href="{{ task_return_href }}" data-confirmation-finish>完成并返回</a>
+    <a class="product-button {% if next_pending_href %}product-button--quiet{% else %}product-button--primary{% endif %}" href="{{ task_return_href }}" data-confirmation-finish>完成并返回</a>
   </div>
   {% else %}
   <h1>先核实这次结果</h1>
