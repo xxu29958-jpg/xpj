@@ -404,6 +404,7 @@ POST /web/duplicates/{expense_id}/reject-current
 POST /web/duplicates/{expense_id}/reject-original
 POST /web/envelopes/save
 POST /web/expenses/new
+POST /web/expenses/new/result
 POST /web/expenses/{expense_id}/confirm
 POST /web/expenses/{expense_id}/correction-rate
 POST /web/expenses/{expense_id}/corrections

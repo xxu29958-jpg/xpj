@@ -15,6 +15,7 @@ internal fun observedExpenseCommand(
     status: PendingMutationStatus,
     binding: LogicalSessionBinding,
     acceptedExpense: Expense? = null,
+    confirmationReceipt: com.ticketbox.domain.model.ExpenseConfirmationReceipt? = null,
 ): PendingExpenseCommand = PendingExpenseCommand(
     row = OutboxRow(
         id = id,
@@ -34,4 +35,5 @@ internal fun observedExpenseCommand(
         idempotencyKey = "original-$id",
     ),
     acceptedExpense = acceptedExpense,
+    confirmationReceipt = confirmationReceipt,
 )

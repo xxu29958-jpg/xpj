@@ -225,7 +225,7 @@
     <div class="mobile-chrome">
       <header class="product-topbar">
       {% if task_return_href|default('') %}
-      <a class="product-button product-button--quiet" href="{{ task_return_href }}"><svg width="20" height="20" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#arrow-left"/></svg> {{ task_return_label }}</a>
+      <a class="product-button product-button--quiet" href="{{ task_return_href }}"><svg width="20" height="20" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#arrow-left"/></svg> <span data-task-return-label>{{ task_return_label }}</span></a>
       <span class="topbar-spacer"></span><span class="product-eyebrow">{{ page_title }}</span>
       {% elif _is_expense_detail %}
       <a class="product-button product-button--quiet" href="{{ edit_return_href }}" data-review-stage="primary"><svg width="20" height="20" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#arrow-left"/></svg> {{ edit_return_label or ('收件箱' if _inbox_task else '流水') }}</a>
@@ -311,6 +311,7 @@
       {% endif %}
       {% if manual_draft_ack %}
       <span hidden data-manual-draft-ack="{{ manual_draft_ack | tojson | forceescape }}"></span>
+      {% if manual_receipt_check is defined and manual_receipt_check %}<span hidden data-manual-receipt-check="{{ manual_receipt_check | tojson | forceescape }}"></span>{% endif %}
       <p hidden data-manual-draft-ack-status role="status" class="product-feedback"></p>
       <a hidden data-manual-original-continue class="product-button product-button--primary">继续添加所选原件 <span aria-hidden="true">→</span></a>
       {% endif %}

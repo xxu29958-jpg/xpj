@@ -11,6 +11,36 @@
   async function retain(scope, ref, file) {
     return JSON.stringify(await files.put(manual.key(ref), scope, file));
   }
+  function buildAttachAction(ack, target, returnEntries) {
+    const action = new URL("/web/expenses/" + target.expenseId + "/original/attach", window.location.origin);
+    action.search = new URLSearchParams({
+      ledger_id: ack.scope.ledgerId,
+      draft_scope: JSON.stringify(ack.scope),
+      idempotency_key: ack.clientRef,
+      expected_row_version: String(target.rowVersion),
+    });
+    attachments.copyBoundedReturnParams(returnEntries, action.searchParams, action, 45);
+    return action;
+  }
+  function hasMatchingAttachCore(existingUrl, ack, target, action) {
+    if (existingUrl.origin !== action.origin || existingUrl.pathname !== action.pathname) return false;
+    if (existingUrl.searchParams.get("ledger_id") !== ack.scope.ledgerId) return false;
+    if (existingUrl.searchParams.get("idempotency_key") !== ack.clientRef) return false;
+    if (existingUrl.searchParams.get("expected_row_version") !== String(target.rowVersion)) return false;
+    return manual.matches(JSON.parse(existingUrl.searchParams.get("draft_scope") || "null"), ack.scope);
+  }
+  function verifyExistingTask(existing, ack, target, action, record) {
+    const existingUrl = new URL(existing.values.action, window.location.origin);
+    if (!manual.matches(existing.scope, ack.scope) || !hasMatchingAttachCore(existingUrl, ack, target, action)) {
+      throw Error("original_task_changed");
+    }
+    const canonicalExisting = buildAttachAction(ack, target, [...existingUrl.searchParams.entries()]);
+    if (record && (canonicalExisting.href !== action.href ||
+        existing.values.file_sha256 !== JSON.parse(record.values.original_file).file_sha256)) {
+      throw Error("original_task_changed");
+    }
+    return canonicalExisting;
+  }
   async function handoff(ack) {
     const record = manual.read(ack.clientRef);
     const task = attachments.store.read(ack.clientRef);
@@ -20,20 +50,18 @@
     if (!target || !Number.isSafeInteger(target.expenseId) || !Number.isSafeInteger(target.rowVersion)) {
       throw Error("original_receipt_target_missing");
     }
-    const action = new URL("/web/expenses/" + target.expenseId + "/original/attach", window.location.origin);
-    action.search = new URLSearchParams({ledger_id: ack.scope.ledgerId, draft_scope: JSON.stringify(ack.scope),
-      idempotency_key: ack.clientRef, expected_row_version: String(target.rowVersion)});
-    const origin = task ? Object.fromEntries(new URL(task.values.action).searchParams) : record.values;
-    manual.fields.filter(name => name.startsWith("return_")).forEach(name => {
-      if (origin[name]) action.searchParams.set(name, origin[name]);
-    });
+    const returnEntries = task
+      ? [...new URL(task.values.action, window.location.origin).searchParams.entries()]
+      : manual.fields.filter(name => name.startsWith("return_") && record.values[name]).map(name => [name, record.values[name]]);
+    const action = buildAttachAction(ack, target, returnEntries);
     await window.navigator.locks.request(attachments.store.key(ack.clientRef), {ifAvailable: true}, async lock => {
       if (!lock) throw Error("original_task_busy");
       const existing = attachments.store.read(ack.clientRef);
       if (existing) {
-        if (!manual.matches(existing.scope, ack.scope) || new URL(existing.values.action).pathname !== action.pathname) throw Error("original_task_changed");
-        if (record && (existing.values.action !== action.href ||
-            existing.values.file_sha256 !== JSON.parse(record.values.original_file).file_sha256)) throw Error("original_task_changed");
+        const canonicalExisting = verifyExistingTask(existing, ack, target, action, record);
+        if (existing.phase === "editing" && existing.values.action !== canonicalExisting.href) {
+          attachments.store.save(ack.scope, ack.clientRef, "editing", {...existing.values, action: canonicalExisting.href});
+        }
         await attachments.readSource(ack.scope, ack.clientRef);
       } else {
         if (!record) throw Error("original_task_removed");

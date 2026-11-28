@@ -31,7 +31,7 @@ from app.routes._web_expense_return_context import (
 from app.routes._web_expense_split_presenter import web_split_members, web_split_rows
 from app.routes._web_funding import funding_form_context
 from app.routes._web_money_views import expense_fx_view
-from app.routes._web_pending_filters import review_queue_position
+from app.routes._web_pending_filters import parse_batch_ids_raw, review_queue_position
 from app.routes.web_common import (
     _amount_yuan,
     _base_ctx,
@@ -41,10 +41,10 @@ from app.routes.web_common import (
     templates,
 )
 from app.services.category_service import list_ledger_category_options
-from app.services.expense_service import get_expense, list_pending
+from app.services.expense_service import get_expense, list_expenses_by_ids, list_pending
 from app.services.expense_service._ocr_facts import resolve_submitted_row_version
 from app.services.ledger_calendar_service import calendar_revision
-from app.services.manual_expense_draft_presenter import manual_draft_ack
+from app.services.manual_expense_draft_presenter import manual_draft_ack, manual_draft_receipt_check
 from app.services.receipt_item_service import list_expense_items
 from app.services.recognition_review_service import recognition_review_context
 
@@ -286,6 +286,7 @@ def web_edit_context(
     ctx["expense_fx"] = expense_fx_view(db, expense=expense)
     ctx["fx_revision_changed"] = basis_changed
     ctx["manual_draft_ack"] = manual_draft_ack(db, getattr(request.state, "web_session_auth", None), expense)
+    ctx["manual_receipt_check"] = manual_draft_receipt_check(db, getattr(request.state, "web_session_auth", None), expense)
     ctx["conflict_current"] = current_expense_view if conflict else None
     ctx.update(_review_submission_context(db, request, form_values))
     ctx["error"] = None
@@ -321,6 +322,9 @@ def _pending_review_position(
 ) -> dict | None:
     if expense.status != "pending" or return_context.return_to != "pending" or inspection:
         return None
+    if raw_ids := parse_batch_ids_raw(return_context.return_batch_ids):
+        owned = {row.id for row in list_expenses_by_ids(db, tenant_id=selected_id, expense_ids=raw_ids)}
+        return review_queue_position([], expense_id=expense.id, filter_key="", owned_batch_ids=[i for i in raw_ids if i in owned])
     pending_views = [_expense_view(row, presentation_currency_code=home_currency_code) for row in list_pending(db, selected_id)]
     return review_queue_position(pending_views, expense_id=expense.id, filter_key=return_context.return_filter)
 

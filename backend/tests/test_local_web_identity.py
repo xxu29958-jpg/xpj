@@ -108,7 +108,9 @@ def test_revoked_installation_source_device_blocks_local_browser_enrollment(
 def test_local_confirmation_mints_web_device_for_installation_account_and_live_role(
     installed_web: _InstalledWeb,
 ) -> None:
-    _, csrf_token, cookie_header = _local_confirmation(installed_web)
+    preview, csrf_token, cookie_header = _local_confirmation(installed_web)
+    gen = re.search(r'name="expected_claim_generation" value="([^"]+)"', preview.text)
+    assert gen is not None
 
     response = installed_web.browser.post(
         "/web/auth/local",
@@ -116,6 +118,7 @@ def test_local_confirmation_mints_web_device_for_installation_account_and_live_r
             "csrf_token": csrf_token,
             "ledger_id": installed_web.shared_ledger_id,
             "next": "/web/pending",
+            "expected_claim_generation": gen.group(1),
         },
         headers={
             "Cookie": cookie_header,
@@ -173,11 +176,14 @@ def test_local_confirmation_mints_web_device_for_installation_account_and_live_r
 def test_local_confirmation_response_loss_replays_same_device_and_token(
     installed_web: _InstalledWeb,
 ) -> None:
-    _, csrf_token, cookie_header = _local_confirmation(installed_web)
+    preview, csrf_token, cookie_header = _local_confirmation(installed_web)
+    gen = re.search(r'name="expected_claim_generation" value="([^"]+)"', preview.text)
+    assert gen is not None
     request = {
         "csrf_token": csrf_token,
         "ledger_id": installed_web.shared_ledger_id,
         "next": "/web/pending",
+        "expected_claim_generation": gen.group(1),
     }
     headers = {
         "Cookie": cookie_header,
@@ -220,7 +226,9 @@ def test_local_confirmation_response_loss_replays_same_device_and_token(
 def test_local_confirmation_proof_cannot_change_ledger_target(
     installed_web: _InstalledWeb,
 ) -> None:
-    _, csrf_token, cookie_header = _local_confirmation(installed_web)
+    preview, csrf_token, cookie_header = _local_confirmation(installed_web)
+    gen = re.search(r'name="expected_claim_generation" value="([^"]+)"', preview.text)
+    assert gen is not None
     headers = {
         "Cookie": cookie_header,
         "Origin": "http://127.0.0.1:8000",
@@ -231,6 +239,7 @@ def test_local_confirmation_proof_cannot_change_ledger_target(
             "csrf_token": csrf_token,
             "ledger_id": installed_web.shared_ledger_id,
             "next": "/web/pending",
+            "expected_claim_generation": gen.group(1),
         },
         headers=headers,
         follow_redirects=False,
@@ -241,6 +250,7 @@ def test_local_confirmation_proof_cannot_change_ledger_target(
             "csrf_token": csrf_token,
             "ledger_id": "owner",
             "next": "/web/pending",
+            "expected_claim_generation": gen.group(1),
         },
         headers=headers,
         follow_redirects=False,

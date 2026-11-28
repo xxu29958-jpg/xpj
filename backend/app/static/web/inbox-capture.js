@@ -183,25 +183,30 @@
     stop.disabled = true;
     status.textContent = "正在结束当前一张；尚未发送的图片会保留，已收到的结果不会取消。";
   });
+  function openUploadedBatchReview() {
+    const acceptedIds = items.map(item => item.result?.receipt?.id).filter(Boolean).map(String);
+    if (!acceptedIds.length) {
+      if (items.some(item => item.result)) window.location.assign("/web/pending?ledger_id=" + encodeURIComponent(scope.ledgerId));
+      return;
+    }
+    const targetId = acceptedIds[0];
+    const row = document.querySelector('.exp-row[data-expense-id="' + targetId + '"] .exp-row-detail[data-fragment-url]');
+    if (row && window.TicketboxWeb?.drawerApi) {
+      const panel = form.closest("details.inbox-capture-panel");
+      if (panel) panel.open = false;
+      const api = window.TicketboxWeb.drawerApi;
+      if (api.openBatch) api.openBatch(row, acceptedIds); else api.open(row);
+      return;
+    }
+    const batchParam = "&return_batch_ids=" + encodeURIComponent(acceptedIds.join(","));
+    window.location.assign("/web/expenses/" + encodeURIComponent(targetId) + "/edit?ledger_id=" + encodeURIComponent(scope.ledgerId) + "&return_to=pending" + batchParam);
+  }
   form.addEventListener("submit", async event => {
     event.preventDefault();
     if (sending) return;
     const ready = items.filter(item => !item.result && item.controller?.state().ready && !item.controller.state().onlineOnly);
     if (!ready.length) {
-      const firstAccepted = items.find(item => item.result?.receipt?.id);
-      if (firstAccepted) {
-        const targetId = firstAccepted.result.receipt.id;
-        const row = document.querySelector('.exp-row[data-expense-id="' + targetId + '"] .exp-row-detail[data-fragment-url]');
-        if (row && window.TicketboxWeb?.drawerApi) {
-          const panel = form.closest("details.inbox-capture-panel");
-          if (panel) panel.open = false;
-          window.TicketboxWeb.drawerApi.open(row);
-          return;
-        }
-        window.location.assign("/web/expenses/" + encodeURIComponent(targetId) + "/edit?ledger_id=" + encodeURIComponent(scope.ledgerId) + "&return_to=pending");
-        return;
-      }
-      if (items.some(item => item.result)) window.location.assign("/web/pending?ledger_id=" + encodeURIComponent(scope.ledgerId));
+      openUploadedBatchReview();
       return;
     }
     sending = true; stopped = false; attempted = true; stop.disabled = false; update();

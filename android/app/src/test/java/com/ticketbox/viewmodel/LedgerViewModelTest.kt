@@ -1087,7 +1087,10 @@ internal class FakeLedgerActions(
         return Result.success(CsvExport("ledger.csv", ByteArray(0)))
     }
 
-    override suspend fun createManualExpense(draft: ExpenseDraft): Result<Expense> {
+    override suspend fun createManualExpense(
+        draft: ExpenseDraft,
+        expectedBinding: com.ticketbox.data.repository.LogicalSessionBinding?,
+    ): Result<Expense> {
         manualCreateCallCount += 1
         lastManualDraft = draft
         manualCreate.failure?.let { return Result.failure(it) }
@@ -1097,10 +1100,17 @@ internal class FakeLedgerActions(
             } else {
                 (confirmed.maxOfOrNull { it.id } ?: 0L) + 1L
             },
-            amountCents = draft.amountCents ?: 0L,
+            amountCents = draft.amountCents ?: draft.originalAmountMinor ?: 0L,
             category = draft.category ?: "其他",
             merchant = draft.merchant ?: "手动",
-        ).copy(clientRef = draft.clientRef, pendingSync = manualCreate.pendingSync, accountingTime = manualCreate.accountingTime)
+        ).copy(
+            originalAmountMinor = draft.originalAmountMinor,
+            originalCurrencyCode = draft.originalCurrencyCode ?: CurrencyCode.CNY,
+            note = draft.note,
+            clientRef = draft.clientRef,
+            pendingSync = manualCreate.pendingSync,
+            accountingTime = manualCreate.accountingTime,
+        )
         confirmed = confirmed + created
         confirmedStream.value = confirmed.map { it.toStreamRow() }
         return Result.success(created)

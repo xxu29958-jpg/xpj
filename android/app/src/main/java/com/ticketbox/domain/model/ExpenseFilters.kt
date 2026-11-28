@@ -34,22 +34,40 @@ fun expenseLedgerMonth(
  * approved — tapping a chip is a manual fill, so it does not run afoul of the
  * "AI/OCR only fills blanks" rule.
  */
+private fun Expense.recentSortKey(): String? =
+    if (accountingTime != null) accountingTime.accountingDate else expenseTime ?: confirmedAt ?: createdAt
+
+private fun Expense.hasReusableRecentCategory(): Boolean {
+    if (categoryOneOff) return false
+    val sub = originalSubmission?.takeIf { rowVersion <= 1L } ?: return true
+    if (sub.categoryChoice != "one_off") return true
+    return sub.category != null && normalizeExpenseCategory(sub.category) != normalizeExpenseCategory(category)
+}
+
 fun recentLedgerMerchants(
     expenses: List<Expense>,
     limit: Int = 8,
 ): List<RecentMerchant> {
     if (limit <= 0) return emptyList()
+    val order = mutableListOf<String>()
     val seen = mutableSetOf<String>()
-    return expenses
-        .asSequence()
-        .sortedByDescending { if (it.accountingTime != null) it.accountingTime.accountingDate else it.expenseTime ?: it.confirmedAt ?: it.createdAt }
-        .mapNotNull { expense ->
-            val merchant = expense.merchant?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            if (!seen.add(merchant.lowercase())) return@mapNotNull null
-            RecentMerchant(merchant = merchant, category = expense.category)
+    val displayByKey = mutableMapOf<String, String>()
+    val categoryByKey = mutableMapOf<String, String>()
+    for (expense in expenses.sortedByDescending { it.recentSortKey() }) {
+        val merchant = expense.merchant?.trim().orEmpty()
+        if (merchant.isEmpty()) continue
+        val key = merchant.lowercase()
+        if (seen.add(key) && order.size < limit) {
+            order += key
+            displayByKey[key] = merchant
         }
-        .take(limit)
-        .toList()
+        if (key in displayByKey && key !in categoryByKey && expense.hasReusableRecentCategory()) {
+            categoryByKey[key] = expense.category
+        }
+    }
+    return order.map { key ->
+        RecentMerchant(merchant = displayByKey.getValue(key), category = categoryByKey[key].orEmpty())
+    }
 }
 
 /**

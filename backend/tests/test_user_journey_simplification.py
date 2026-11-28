@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import socket
+import subprocess
+import threading
+import time
 from collections.abc import Iterator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+import uvicorn
+from fastapi.responses import Response
 from sqlalchemy import func, select
 
 from app.database import SessionLocal
+from app.main import app
 from app.middleware.csrf import CSRF_COOKIE_NAME
 from app.models import (
     AccountMovement,
@@ -20,11 +30,12 @@ from app.models import (
     FinancialAccount,
     LedgerLearningEvent,
 )
-from app.routes.web_auth import SESSION_COOKIE_NAME
+from app.routes.web_auth import SESSION_COOKIE_NAME, set_session_cookie
 from app.services.currency_binding_service import resolve_write_capability
 from app.services.expense_accounting_time_service import refresh_legacy_expense_time
 from app.services.pending_review_bulk_service import SKIP_REASON_STALE, apply_review_bulk
 from app.services.time_service import now_utc
+from tests import _web_browser_test_support as browser_runtime
 from tests._local_web_identity_support import (
     _connect_local_session,
     _InstalledWeb,
@@ -268,8 +279,25 @@ def test_j3_manual_continue_and_recent_merchants_keep_ledger_and_idempotency_bou
     assert payload["next_client_ref"] != hidden["client_ref"]
     assert len(payload["funding_accounts"]) == 1
 
-    # Native no-JS fallback with one_off category must NOT carry the one_off category forward
-    form_data_2 = {**form_data, "client_ref": payload["next_client_ref"], "amount_major": "19.00"}
+    # Native no-JS fallback: checkbox carries category_one_off=1 while hidden category_choice stays ""
+    one_off_box = re.search(
+        r'<input[^>]*type="checkbox"[^>]*name="([^"]+)"[^>]*value="([^"]+)"[^>]*data-category-one-off',
+        page.text,
+    )
+    assert one_off_box is not None
+    assert hidden.get("category_choice", "") == ""
+    form_data_2 = {
+        **hidden,
+        "client_ref": payload["next_client_ref"],
+        "amount_major": "19.00",
+        "currency_code": "CNY",
+        "merchant": "星巴克",
+        "category": "商务招待",
+        one_off_box.group(1): one_off_box.group(2),
+        "spent_at": "2026-09-10T09:35",
+        "note": "",
+        "after_save": "continue",
+    }
     native_headers = {
         "Cookie": f"{session_cookie}; {CSRF_COOKIE_NAME}={csrf_seed}",
         "Origin": "http://127.0.0.1:8000",
@@ -280,6 +308,12 @@ def test_j3_manual_continue_and_recent_merchants_keep_ledger_and_idempotency_bou
     assert native_resp.status_code == 303
     assert "carried_merchant=" in native_resp.headers["location"]
     assert "carried_category=" not in native_resp.headers["location"]
+    next_page = installed_web.browser.get(native_resp.headers["location"], headers=native_headers)
+    assert next_page.status_code == 200
+    next_cat = re.search(r'<input[^>]*id="manual-expense-category"[^>]*value="([^"]*)"', next_page.text)
+    next_merch = re.search(r'<input[^>]*id="manual-expense-merchant"[^>]*value="([^"]*)"', next_page.text)
+    assert next_cat is not None and next_cat.group(1) == "其他"
+    assert next_merch is not None and next_merch.group(1) == "星巴克"
 
     with SessionLocal() as db:
         count = db.scalar(
@@ -291,6 +325,123 @@ def test_j3_manual_continue_and_recent_merchants_keep_ledger_and_idempotency_bou
             )
         )
         assert count == 3
+
+    # R27-A2 + R28-A1: Native "记下，再记一笔" with 64-char tag + 80-char query + 64-char category + 255-char merchant
+    # (even backdated to 2020 behind >8 newer merchants, with zero JS / zero Web Locks!) keeps 303 Location <= 4,096 chars
+    # AND prefills the visible <input id="manual-expense-merchant"> directly via carried_from_ref!
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    with SessionLocal() as db:
+        resolve_write_capability(db)
+        for idx in range(9):
+            newer = Expense(
+                tenant_id=installed_web.shared_ledger_id,
+                merchant=f"更晚近期商家{idx}",
+                category="餐饮",
+                amount_cents=1000 + idx,
+                original_amount_minor=1000 + idx,
+                original_currency_code="CNY",
+                home_currency_code="CNY",
+                fx_status="ready",
+                source="手动记账",
+                raw_text="",
+                status="confirmed",
+                confirmed_at=now,
+                created_at=now,
+                expense_time=now,
+            )
+            refresh_legacy_expense_time(db, newer)
+            db.add(newer)
+        db.commit()
+
+    heavy_origin_query = urlencode({
+        "ledger_id": installed_web.shared_ledger_id,
+        "return_to": "confirmed",
+        "return_tag": "标" * 64,
+        "return_query": "查" * 80,
+        "return_category": "类" * 64,
+    })
+    heavy_entry = installed_web.browser.get(
+        f"/web/expenses/new?{heavy_origin_query}",
+        headers=native_headers,
+    )
+    assert heavy_entry.status_code == 200
+    heavy_hidden = _unescaped_hidden_fields(heavy_entry.text)
+    long_merchant = "商" * 255
+    heavy_post = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **heavy_hidden,
+            "amount_major": "33.00",
+            "currency_code": "CNY",
+            "merchant": long_merchant,
+            "category": "餐饮",
+            "spent_at": "2020-01-01T09:40",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers={
+            **native_headers,
+            "Accept": "text/html,application/xhtml+xml",
+        },
+        follow_redirects=False,
+    )
+    assert heavy_post.status_code == 303
+    heavy_loc = heavy_post.headers["location"]
+    assert len("http://127.0.0.1:54321" + heavy_loc) <= 4096
+    heavy_loc_qs = parse_qs(urlsplit(heavy_loc).query)
+    assert heavy_loc_qs.get("return_tag") == ["标" * 64]
+    assert heavy_loc_qs.get("return_query") == ["查" * 80]
+    assert heavy_loc_qs.get("return_category") == ["类" * 64]
+    assert heavy_loc_qs.get("carried_currency") == ["CNY"]
+    assert heavy_loc_qs.get("carried_category") == ["餐饮"]
+    assert heavy_loc_qs.get("carried_from_ref") == [heavy_hidden["client_ref"]]
+    assert "carried_merchant" not in heavy_loc_qs
+    with SessionLocal() as db:
+        long_rows_1 = db.scalars(
+            select(Expense).where(
+                Expense.tenant_id == installed_web.shared_ledger_id,
+                Expense.merchant == long_merchant,
+            )
+        ).all()
+        assert len(long_rows_1) == 1 and long_rows_1[0].amount_cents == 3300
+
+    heavy_next = installed_web.browser.get(heavy_loc, headers=native_headers)
+    assert heavy_next.status_code == 200
+    heavy_next_merch = re.search(r'<input[^>]*id="manual-expense-merchant"[^>]*value="([^"]*)"', heavy_next.text)
+    heavy_next_cat = re.search(r'<input[^>]*id="manual-expense-category"[^>]*value="([^"]*)"', heavy_next.text)
+    assert heavy_next_merch is not None and heavy_next_merch.group(1) == long_merchant
+    assert heavy_next_cat is not None and heavy_next_cat.group(1) == "餐饮"
+
+    # Submit a second native bill from heavy_next using the prefilled merchant value without retyping:
+    heavy_next_hidden = _unescaped_hidden_fields(heavy_next.text)
+    heavy_post_2 = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **heavy_next_hidden,
+            "amount_major": "44.00",
+            "currency_code": "CNY",
+            "merchant": heavy_next_merch.group(1),
+            "category": heavy_next_cat.group(1),
+            "spent_at": "2020-01-01T09:45",
+            "note": "",
+            "after_save": "",
+        },
+        headers={
+            **native_headers,
+            "Accept": "text/html,application/xhtml+xml",
+        },
+        follow_redirects=False,
+    )
+    assert heavy_post_2.status_code == 303
+    with SessionLocal() as db:
+        long_rows_2 = db.scalars(
+            select(Expense).where(
+                Expense.tenant_id == installed_web.shared_ledger_id,
+                Expense.merchant == long_merchant,
+            ).order_by(Expense.id.asc())
+        ).all()
+        assert [r.amount_cents for r in long_rows_2] == [3300, 4400]
 
 
 def test_j4_owner_pairing_exposes_csp_safe_copy_controls(installed_web: _InstalledWeb) -> None:
@@ -418,3 +569,765 @@ def test_j5_nodiff_ocr_version_bump_absorbs_cleanly_while_real_changes_still_con
         )
         assert bulk.success_ids == [ids[1]]
         assert bulk.skipped_reasons == {SKIP_REASON_STALE: 2}
+
+
+def _assert_one_off_checkbox_checked(html_text: str) -> tuple[str, str]:
+    match = re.search(r"<input\b[^>]*\bname=\"category_one_off\"[^>]*>", html_text)
+    assert match is not None, "missing category_one_off checkbox in rendered HTML"
+    tag = match.group(0)
+    assert re.search(r"\bchecked\b", tag) is not None, f"expected checked checkbox on 422 page, got: {tag}"
+    val_match = re.search(r'\bvalue="([^"]*)"', tag)
+    assert val_match is not None
+    return "category_one_off", val_match.group(1)
+
+
+def _assert_rendered_next_category(browser, location: str, headers: dict[str, str], expected_category: str) -> str:
+    next_page = browser.get(location, headers=headers)
+    assert next_page.status_code == 200
+    next_cat = re.search(r'<input[^>]*id="manual-expense-category"[^>]*value="([^"]*)"', next_page.text)
+    assert next_cat is not None and next_cat.group(1) == expected_category
+    return next_page.text
+
+
+def test_j3_native_one_off_422_toggle_and_continued_category_learning_attribution(
+    installed_web: _InstalledWeb,
+) -> None:
+    session_token = _connect_local_session(
+        installed_web, ledger_id=installed_web.shared_ledger_id, next_url="/web/expenses/new"
+    )
+    session_cookie = f"{SESSION_COOKIE_NAME}={session_token}"
+    page = installed_web.browser.get(
+        f"/web/expenses/new?ledger_id={installed_web.shared_ledger_id}",
+        headers={"Cookie": session_cookie},
+    )
+    csrf_seed = page.cookies.get(CSRF_COOKIE_NAME) or installed_web.browser.cookies.get(CSRF_COOKIE_NAME)
+    native_headers = {"Cookie": f"{session_cookie}; {CSRF_COOKIE_NAME}={csrf_seed}", "Origin": "http://127.0.0.1:8000"}
+    hidden_0 = _unescaped_hidden_fields(page.text)
+
+    # 1a. R10-B1 + R11-EG1 + R11-B3 (Branch A: keep visible checked state from 422 HTML with SAME client_ref, follow 303)
+    ref_keep = "b" * 32
+    err_keep = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_0,
+            "client_ref": ref_keep,
+            "amount_major": "bad-amount",
+            "currency_code": "CNY",
+            "merchant": "独次会所",
+            "category": "商务招待",
+            "category_one_off": "1",
+            "spent_at": "2026-09-10T09:30",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=native_headers,
+    )
+    assert err_keep.status_code == 422
+    hidden_keep = _unescaped_hidden_fields(err_keep.text)
+    assert hidden_keep["client_ref"] == ref_keep
+    assert hidden_keep["category_choice"] == "one_off"
+    assert hidden_keep["category_one_off_present"] == "1"
+    cb_name, cb_val = _assert_one_off_checkbox_checked(err_keep.text)
+    assert (cb_name, cb_val) == ("category_one_off", "1")
+
+    kept_resp = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_keep,
+            cb_name: cb_val,
+            "amount_major": "19.00",
+            "currency_code": "CNY",
+            "merchant": "独次会所",
+            "category": "商务招待",
+            "spent_at": "2026-09-10T09:30",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=native_headers,
+        follow_redirects=False,
+    )
+    assert kept_resp.status_code == 303 and "carried_category=" not in kept_resp.headers["location"]
+    kept_next_html = _assert_rendered_next_category(
+        installed_web.browser, kept_resp.headers["location"], native_headers, "其他"
+    )
+    # R11-B3 + R12-N1: brand-new merchant saved ONLY as one_off exposes merchant chip with empty data-recent-category,
+    # and the recent-merchants container stays hidden in raw HTML until JS + Web Locks activates it.
+    assert 'data-recent-merchant="独次会所" data-recent-category=""' in kept_next_html
+    assert re.search(r"<div[^>]*\bdata-recent-merchants\b[^>]*\bhidden\b", kept_next_html) is not None
+
+    # 1b. R10-B1 + R11-EG1 + R11-B1 + R12-B2:
+    # Start strictly from real rendered hidden_0 (NO synthetic category_manual="1"!).
+    def _learning_intents() -> list[str | None]:
+        with SessionLocal() as db:
+            rows = db.scalars(
+                select(LedgerLearningEvent)
+                .where(LedgerLearningEvent.tenant_id == installed_web.shared_ledger_id)
+                .order_by(LedgerLearningEvent.id.asc())
+            ).all()
+            return [json.loads(r.after_payload).get("_category_intent") for r in rows]
+
+    assert hidden_0["category_initial"] == "其他"
+    assert hidden_0.get("category_manual", "") == ""
+    intents_before_b = _learning_intents()
+    assert intents_before_b == ["one_off"]
+
+    ref_uncheck = "c" * 32
+    err_uncheck = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_0,
+            "client_ref": ref_uncheck,
+            "amount_major": "bad-amount",
+            "currency_code": "CNY",
+            "merchant": "咖啡工坊",
+            "category": "商务招待",
+            "category_one_off": "1",
+            "spent_at": "2026-09-10T09:35",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=native_headers,
+    )
+    assert err_uncheck.status_code == 422
+    hidden_uncheck = _unescaped_hidden_fields(err_uncheck.text)
+    assert hidden_uncheck["client_ref"] == ref_uncheck
+    assert hidden_uncheck["category_choice"] == "one_off"
+    assert hidden_uncheck["category_initial"] == "其他"
+    assert hidden_uncheck["category_one_off_present"] == "1"
+    _assert_one_off_checkbox_checked(err_uncheck.text)
+
+    unchecked_resp = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_uncheck,
+            "amount_major": "21.00",
+            "currency_code": "CNY",
+            "merchant": "咖啡工坊",
+            "category": "商务招待",
+            "spent_at": "2026-09-10T09:35",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=native_headers,
+        follow_redirects=False,
+    )
+    assert unchecked_resp.status_code == 303 and "carried_category=" in unchecked_resp.headers["location"]
+    carried_page_html = _assert_rendered_next_category(
+        installed_web.browser, unchecked_resp.headers["location"], native_headers, "商务招待"
+    )
+    assert _learning_intents() == ["one_off", "manual"]
+
+    # 1c. R12-B2 Control group: carried category ("商务招待") on continued native page -> check one_off -> 422 -> uncheck -> 0 events!
+    hidden_carried = _unescaped_hidden_fields(carried_page_html)
+    assert hidden_carried["category_initial"] == "商务招待"
+    ref_carried = "e" * 32
+    err_carried = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_carried,
+            "client_ref": ref_carried,
+            "amount_major": "bad-amount",
+            "currency_code": "CNY",
+            "merchant": "咖啡工坊",
+            "category": "商务招待",
+            "category_one_off": "1",
+            "spent_at": "2026-09-10T09:36",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=native_headers,
+    )
+    assert err_carried.status_code == 422
+    hidden_carried_422 = _unescaped_hidden_fields(err_carried.text)
+    assert hidden_carried_422["client_ref"] == ref_carried
+    _assert_one_off_checkbox_checked(err_carried.text)
+    carried_retry = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_carried_422,
+            "amount_major": "22.00",
+            "currency_code": "CNY",
+            "merchant": "咖啡工坊",
+            "category": "商务招待",
+            "spent_at": "2026-09-10T09:36",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=native_headers,
+        follow_redirects=False,
+    )
+    assert carried_retry.status_code == 303
+    assert _learning_intents() == ["one_off", "manual"]
+
+    # 2. R10-B2 + R11-B3 + R12-B3: Entry #1 explicit manual choice (+1 event); Entry #2 carried "" (+0 events);
+    # then 65 intervening confirmed rows of other merchants before Entry #3 one_off -> "连记早餐铺" STILL resolves reusable "餐饮"!
+    json_headers = {**native_headers, "X-Ticketbox-Manual-Continue": "1", "Accept": "application/json"}
+    r1 = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_0,
+            "client_ref": "d" * 32,
+            "amount_major": "15.00",
+            "currency_code": "CNY",
+            "merchant": "连记早餐铺",
+            "category": "餐饮",
+            "category_choice": "manual",
+            "spent_at": "2026-09-10T08:00",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=json_headers,
+    )
+    assert r1.status_code == 200
+    assert _learning_intents() == ["one_off", "manual", "manual"]
+
+    r2 = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_0,
+            "client_ref": r1.json()["next_client_ref"],
+            "amount_major": "18.00",
+            "currency_code": "CNY",
+            "merchant": "连记早餐铺",
+            "category": "餐饮",
+            "category_choice": "",
+            "spent_at": "2026-09-10T08:05",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=json_headers,
+    )
+    assert r2.status_code == 200
+    assert _learning_intents() == ["one_off", "manual", "manual"]
+
+    with SessionLocal() as db:
+        resolve_write_capability(db)
+        for idx in range(65):
+            mm = f"{10 + (idx // 60):02d}"
+            ss = f"{idx % 60:02d}"
+            ts = datetime.fromisoformat(f"2026-09-10T09:{mm}:{ss}+08:00")
+            db.add(
+                Expense(
+                    tenant_id=installed_web.shared_ledger_id,
+                    amount_cents=1000 + idx,
+                    home_currency_code="CNY",
+                    original_currency_code="CNY",
+                    original_amount_minor=1000 + idx,
+                    merchant=f"穿插商户{idx % 5:02d}",
+                    category="购物",
+                    note="",
+                    source="手动记账",
+                    status="confirmed",
+                    expense_time=ts,
+                    created_at=ts,
+                    updated_at=ts,
+                    confirmed_at=ts,
+                )
+            )
+        db.commit()
+
+    r3_one_off = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **hidden_0,
+            "client_ref": r2.json()["next_client_ref"],
+            "amount_major": "88.00",
+            "currency_code": "CNY",
+            "merchant": "连记早餐铺",
+            "category": "商务招待",
+            "category_choice": "one_off",
+            "spent_at": "2026-09-10T10:00",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers=json_headers,
+    )
+    assert r3_one_off.status_code == 200
+    assert _learning_intents() == ["one_off", "manual", "manual", "one_off"]
+    recent_by_merchant = {item["merchant"]: item["category"] for item in r3_one_off.json()["recent_merchants"]}
+    assert recent_by_merchant["独次会所"] == ""
+    assert recent_by_merchant["连记早餐铺"] == "餐饮"
+    with SessionLocal() as db:
+        from app.services.expense_response_service import expenses_to_responses
+
+        second_row = db.scalar(
+            select(Expense).where(
+                Expense.tenant_id == installed_web.shared_ledger_id,
+                Expense.merchant == "连记早餐铺",
+                Expense.original_amount_minor == 1800,
+            )
+        )
+        assert second_row is not None and second_row.category == "餐饮"
+        target_rows = list(
+            db.scalars(
+                select(Expense).where(
+                    Expense.tenant_id == installed_web.shared_ledger_id,
+                    Expense.merchant.in_(("独次会所", "连记早餐铺")),
+                )
+            )
+        )
+        by_key = {
+            (row.merchant, row.original_amount_minor): row.category_one_off
+            for row in expenses_to_responses(db, tenant_id=installed_web.shared_ledger_id, expenses=target_rows)
+        }
+        assert by_key[("独次会所", 1900)] is True
+        assert by_key[("连记早餐铺", 1500)] is False
+        assert by_key[("连记早餐铺", 1800)] is False
+        assert by_key[("连记早餐铺", 8800)] is True
+    _assert_one_off_survives_learning_cleanup(installed_web, native_headers)
+
+
+def _assert_one_off_survives_learning_cleanup(
+    installed_web: _InstalledWeb, native_headers: dict[str, str]
+) -> None:
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from app.services.expense_response_service import expenses_to_responses
+    from app.services.learning_service._maintenance import (
+        get_status_overview,
+        run_full_maintenance,
+    )
+    from app.services.time_service import now_utc
+
+    tid = installed_web.shared_ledger_id
+    with SessionLocal() as db:
+        events = list(
+            db.scalars(
+                select(LedgerLearningEvent)
+                .where(LedgerLearningEvent.tenant_id == tid)
+                .order_by(LedgerLearningEvent.id.asc())
+            )
+        )
+        intents_and_retentions = [
+            (json.loads(ev.after_payload).get("_category_intent"), ev.retention_days)
+            for ev in events
+        ]
+        assert intents_and_retentions == [
+            ("one_off", 0),
+            ("manual", 180),
+            ("manual", 180),
+            ("one_off", 0),
+        ]
+        # Also cover pre-upgrade historical one_off events that carried retention_days=180.
+        events[0].retention_days = 180
+        past = now_utc() - timedelta(days=200)
+        db.execute(
+            update(LedgerLearningEvent)
+            .where(LedgerLearningEvent.tenant_id == tid)
+            .values(created_at=past)
+        )
+        db.commit()
+
+        overview = get_status_overview(db, tenant_id=tid)
+        assert overview.ledger_learning_events.expired_candidate_rows == 2
+        maint = run_full_maintenance(db, tenant_id=tid)
+        assert maint.cleanup.ledger_learning_events == 2
+
+        target_rows = list(
+            db.scalars(
+                select(Expense).where(
+                    Expense.tenant_id == tid,
+                    Expense.merchant.in_(("独次会所", "连记早餐铺")),
+                )
+            )
+        )
+        by_key = {
+            (row.merchant, row.original_amount_minor): row.category_one_off
+            for row in expenses_to_responses(db, tenant_id=tid, expenses=target_rows)
+        }
+        assert by_key[("独次会所", 1900)] is True
+        assert by_key[("连记早餐铺", 1500)] is False
+        assert by_key[("连记早餐铺", 1800)] is False
+        assert by_key[("连记早餐铺", 8800)] is True
+
+    after_cleanup_page = installed_web.browser.get(
+        f"/web/expenses/new?ledger_id={tid}", headers=native_headers
+    )
+    assert after_cleanup_page.status_code == 200
+    assert 'data-recent-merchant="独次会所" data-recent-category=""' in after_cleanup_page.text
+    assert 'data-recent-merchant="连记早餐铺" data-recent-category="餐饮"' in after_cleanup_page.text
+    club_id = _assert_same_expense_supersession_cleanup(installed_web, native_headers)
+    _assert_null_intent_learning_cleanup(installed_web, native_headers, club_id)
+
+
+def _assert_same_expense_supersession_cleanup(
+    installed_web: _InstalledWeb, native_headers: dict[str, str]
+) -> int:
+    from datetime import timedelta
+
+    from app.schemas import ExpenseCorrectionRequest
+    from app.services.expense_correction_service import correct_expense
+    from app.services.expense_response_service import expenses_to_responses
+    from app.services.learning_service import cleanup_expired_learning_events
+    from app.services.learning_service._maintenance import get_status_overview
+    from app.services.time_service import now_utc
+
+    tid = installed_web.shared_ledger_id
+    with SessionLocal() as db:
+        club_exp = db.scalar(
+            select(Expense).where(
+                Expense.tenant_id == tid, Expense.merchant == "独次会所", Expense.original_amount_minor == 1900
+            )
+        )
+        assert club_exp is not None
+        club_id = int(club_exp.id)
+        correct_expense(
+            db,
+            expense_id=club_id,
+            tenant_id=tid,
+            payload=ExpenseCorrectionRequest(
+                expected_row_version=club_exp.row_version,
+                reason="转为日常餐饮",
+                category="餐饮",
+                category_choice="manual",
+            ),
+            actor_account_id=installed_web.installation_account_id,
+            actor_device_id=None,
+            idempotency_key="r15-club-manual-corr",
+        )
+        club_events = list(
+            db.scalars(
+                select(LedgerLearningEvent)
+                .where(LedgerLearningEvent.tenant_id == tid, LedgerLearningEvent.subject_id == club_id)
+                .order_by(LedgerLearningEvent.id.asc())
+            )
+        )
+        assert [
+            (json.loads(ev.after_payload).get("_category_intent"), ev.retention_days) for ev in club_events
+        ] == [("one_off", 180), ("manual", 180)]
+        ev1_id, ev2_id = club_events[0].id, club_events[1].id
+        now_anchor = now_utc()
+        club_events[0].created_at = now_anchor - timedelta(days=50)
+        club_events[1].created_at = now_anchor - timedelta(days=200)
+        db.commit()
+        assert get_status_overview(db, tenant_id=tid).ledger_learning_events.expired_candidate_rows == 0
+        assert cleanup_expired_learning_events(db, tenant_id=tid, batch_size=1) == 0
+
+        db.get(LedgerLearningEvent, ev1_id).created_at = now_anchor - timedelta(days=210)
+        db.commit()
+        assert get_status_overview(db, tenant_id=tid).ledger_learning_events.expired_candidate_rows == 1
+        assert cleanup_expired_learning_events(db, tenant_id=tid, batch_size=1) == 1
+        assert db.get(LedgerLearningEvent, ev1_id) is None and db.get(LedgerLearningEvent, ev2_id) is not None
+        mid_dto = expenses_to_responses(db, tenant_id=tid, expenses=[db.get(Expense, club_id)])[0]
+        assert mid_dto.category == "餐饮" and mid_dto.category_one_off is False
+
+    mid_page = installed_web.browser.get(f"/web/expenses/new?ledger_id={tid}", headers=native_headers)
+    assert 'data-recent-merchant="独次会所" data-recent-category="餐饮"' in mid_page.text
+
+    with SessionLocal() as db:
+        assert get_status_overview(db, tenant_id=tid).ledger_learning_events.expired_candidate_rows == 1
+        assert cleanup_expired_learning_events(db, tenant_id=tid, batch_size=1) == 1
+        assert db.get(LedgerLearningEvent, ev2_id) is None
+        post_dto = expenses_to_responses(db, tenant_id=tid, expenses=[db.get(Expense, club_id)])[0]
+        assert post_dto.category == "餐饮" and post_dto.category_one_off is False
+
+    post_page = installed_web.browser.get(f"/web/expenses/new?ledger_id={tid}", headers=native_headers)
+    assert post_page.status_code == 200
+    assert 'data-recent-merchant="独次会所" data-recent-category="餐饮"' in post_page.text
+    return club_id
+
+
+def _assert_null_intent_learning_cleanup(
+    installed_web: _InstalledWeb, native_headers: dict[str, str], club_id: int
+) -> None:
+    from datetime import timedelta
+
+    from app.schemas import ExpenseCorrectionRequest
+    from app.services.expense_correction_service import correct_expense
+    from app.services.expense_response_service import expenses_to_responses
+    from app.services.learning_service._maintenance import (
+        get_status_overview,
+        run_full_maintenance,
+    )
+    from app.services.time_service import now_utc
+
+    tid = installed_web.shared_ledger_id
+    with SessionLocal() as db:
+        refreshed_club = db.get(Expense, club_id)
+        assert refreshed_club is not None
+        correct_expense(
+            db,
+            expense_id=club_id,
+            tenant_id=tid,
+            payload=ExpenseCorrectionRequest(
+                expected_row_version=refreshed_club.row_version,
+                reason="普通分类调整",
+                category="交通",
+            ),
+            actor_account_id=installed_web.installation_account_id,
+            actor_device_id=None,
+            idempotency_key="r15-club-null-intent-corr",
+        )
+        ev_null = db.scalar(
+            select(LedgerLearningEvent)
+            .where(LedgerLearningEvent.tenant_id == tid, LedgerLearningEvent.subject_id == club_id)
+            .order_by(LedgerLearningEvent.id.desc())
+        )
+        assert ev_null is not None
+        assert json.loads(ev_null.after_payload).get("_category_intent") is None
+        assert ev_null.retention_days == 180
+        ev_null_id = ev_null.id
+        ev_null.created_at = now_utc() - timedelta(days=200)
+        db.commit()
+
+        assert get_status_overview(db, tenant_id=tid).ledger_learning_events.expired_candidate_rows == 1
+        maint2 = run_full_maintenance(db, tenant_id=tid)
+        assert maint2.cleanup.ledger_learning_events == 1
+        assert db.get(LedgerLearningEvent, ev_null_id) is None
+        assert get_status_overview(db, tenant_id=tid).ledger_learning_events.expired_candidate_rows == 0
+        final_dto = expenses_to_responses(db, tenant_id=tid, expenses=[db.get(Expense, club_id)])[0]
+        assert final_dto.category == "交通" and final_dto.category_one_off is False
+
+    final_page = installed_web.browser.get(f"/web/expenses/new?ledger_id={tid}", headers=native_headers)
+    assert 'data-recent-merchant="独次会所" data-recent-category="交通"' in final_page.text
+
+
+def _run_edge_legacy_funding_unlock_probe(
+    edge: str, cdp, profile: Path, port: int, fund_pub: str, fund_ver: int
+) -> dict[str, object]:
+    profile.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [
+            edge, "--headless=new", "--window-size=1440,900", "--disable-background-networking",
+            "--disable-gpu", "--no-first-run", "--remote-allow-origins=*", "--remote-debugging-port=0",
+            f"--user-data-dir={profile}", "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    page = browser_ep = None
+    try:
+        dt_port, browser_path = cdp._wait_for_devtools(profile, proc)
+        browser_ep = f"ws://127.0.0.1:{dt_port}{browser_path}"
+        page = cdp._WebSocket(cdp._page_websocket(dt_port))
+        page.request("Page.enable")
+        page.request("Page.setLifecycleEventsEnabled", {"enabled": True})
+        nav = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/__test_j3_legacy_funding_session"})
+        cdp._wait_for_document(page, nav, f"http://127.0.0.1:{port}/web/expenses/new")
+
+        def poll(expr: str) -> str:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                ev = cdp._evaluate_script(page, expr)
+                if isinstance(ev, dict) and ev.get("value") not in (None, False, ""):
+                    return str(ev["value"])
+                time.sleep(0.03)
+            raise AssertionError(f"Timed out: {expr}")
+
+        poll('document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"')
+        seed_js = f"""
+        (() => {{
+          const form = document.querySelector("[data-manual-draft-scope]");
+          const scope = JSON.parse(form.dataset.manualDraftScope);
+          const legacyJson = JSON.stringify([{{
+            component_id: "11111111-1111-4111-8111-111111111111",
+            account_public_id: {json.dumps(fund_pub)},
+            account_row_version: {fund_ver},
+            account_currency: "CNY",
+            account_name: "人民币卡",
+            expense_currency: "USD",
+            expense_amount: "12.00",
+            account_amount: "12.00"
+          }}]);
+          const explicitJson = JSON.stringify([{{
+            component_id: "22222222-2222-4222-8222-222222222222",
+            account_public_id: {json.dumps(fund_pub)},
+            account_row_version: {fund_ver},
+            account_currency: "CNY",
+            account_name: "人民币卡",
+            expense_currency: "USD",
+            expense_amount: "12.00",
+            account_amount: "86.40",
+            account_amount_explicit: true
+          }}]);
+          const legacyManual8640Json = JSON.stringify([{{
+            component_id: "44444444-4444-4444-8444-444444444444",
+            account_public_id: {json.dumps(fund_pub)},
+            account_row_version: {fund_ver},
+            account_currency: "CNY",
+            account_name: "人民币卡",
+            expense_currency: "USD",
+            expense_amount: "12.00",
+            account_amount: "86.40"
+          }}]);
+          const base = {{
+            amount_major: "12.00", currency_code: "USD", home_currency_code: form.elements.home_currency_code.value,
+            merchant: "真实Edge旧稿", category: "餐饮", spent_at: "2026-09-10T09:30", note: ""
+          }};
+          window.TicketboxManualDrafts.save(scope, "1".repeat(32), "submitted", {{ ...base, funding_json: legacyJson }});
+          window.TicketboxManualDrafts.save(scope, "2".repeat(32), "editing", {{ ...base, funding_json: explicitJson }});
+          window.TicketboxManualDrafts.save(scope, "3".repeat(32), "editing", {{ ...base, funding_json: legacyJson }});
+          window.TicketboxManualDrafts.save(scope, "4".repeat(32), "editing", {{ ...base, funding_json: legacyManual8640Json }});
+          window.__legacyExpected = legacyJson;
+          return "seeded";
+        }})()
+        """
+        assert poll(seed_js) == "seeded"
+        cdp._evaluate_script(page, 'location.hash = "#manual-" + "1".repeat(32); "ok"')
+        sub_val = poll(
+            'document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "submitted" '
+            '? String(document.querySelector("[name=funding_json]").value === window.__legacyExpected) : ""'
+        )
+        cdp._evaluate_script(page, 'location.hash = "#manual-" + "2".repeat(32); "ok"')
+        exp_val = poll(
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const fs = f?.querySelector("[data-manual-edit-fields]"); '
+            'const inp = f?.querySelector(\'[data-funding-amount-key="account_amount"]\'); '
+            'if (f?.dataset.manualDraftState !== "editing" || fs?.disabled || !inp) return ""; '
+            'return JSON.parse(f.elements.funding_json.value)[0].account_amount + "|" + inp.value; })()'
+        )
+        # R27-A1 + R28-E1 in Real Edge: on the SAME 86.40 CNY draft ("4".repeat(32)),
+        # edit ONLY note -> perform a REAL full-page document reload (unload + reload + Web Lock re-acquire)
+        # -> submit BEFORE confirming (422 refused, 86.40 still visible!) -> then confirm 86.40!
+        cdp._evaluate_script(page, 'location.hash = "#manual-" + "4".repeat(32); "ok"')
+        poll(
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const btn = f?.querySelector("[data-funding-confirm-legacy]"); '
+            'if (f?.dataset.manualDraftState !== "editing" || !btn) return ""; '
+            'f.elements.note.value = "只改备注不丢86.40"; '
+            'f.elements.note.dispatchEvent(new Event("input", { bubbles: true })); '
+            'window.__preReloadSentinel = 1; '
+            'return "note_saved"; })()'
+        )
+        page.request("Page.reload", {"ignoreCache": True})
+        assert page.wait_for_document(
+            str(nav["frameId"]), f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0
+        )
+        poll(
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const btn = f?.querySelector("[data-funding-confirm-legacy]"); '
+            'const inp = f?.querySelector(\'[data-funding-amount-key="account_amount"]\'); '
+            'if (window.__preReloadSentinel !== undefined || f?.dataset.manualDraftState !== "editing" || !btn || !inp) return ""; '
+            'if (f.elements.note.value !== "只改备注不丢86.40" || inp.value !== "" || !btn.textContent.includes("86.40 CNY")) return ""; '
+            'return "reloaded_ok"; })()'
+        )
+        cdp._evaluate_script(page, 'document.querySelector("[data-manual-submit]").click(); "clicked_unconfirmed_8640"')
+        assert page.wait_for_document(
+            str(nav["frameId"]), f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0
+        )
+        r27_recovered = poll(
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const btn = f?.querySelector("[data-funding-confirm-legacy]"); '
+            'const rec = window.TicketboxManualDrafts?.read("4".repeat(32)); '
+            'if (!rec || f?.dataset.manualDraftState !== "editing" || !document.body.textContent.includes("金额格式不正确") || !btn) return ""; '
+            'const prePart = JSON.parse(rec.values.funding_json)[0]; '
+            'if (prePart.account_amount !== "" || prePart.legacy_unconfirmed_account_amount !== "86.40") return ""; '
+            'btn.click(); '
+            'const inp = f.querySelector(\'[data-funding-amount-key="account_amount"]\'); '
+            'const afterBtn = f.querySelector("[data-funding-confirm-legacy]"); '
+            'const stored = JSON.parse(window.TicketboxManualDrafts.read("4".repeat(32)).values.funding_json)[0]; '
+            'return inp.value + "|" + stored.account_amount + "|" + String(stored.account_amount_explicit) + "|" + String(afterBtn === null); })()'
+        )
+        cdp._evaluate_script(page, 'location.hash = "#manual-" + "3".repeat(32); "ok"')
+        leg_val = poll(
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const fs = f?.querySelector("[data-manual-edit-fields]"); '
+            'const inp = f?.querySelector(\'[data-funding-amount-key="account_amount"]\'); '
+            'if (f?.dataset.manualDraftState !== "editing" || fs?.disabled || !inp) return ""; '
+            'return JSON.stringify({ raw: JSON.parse(f.elements.funding_json.value)[0].account_amount, '
+            'input: inp.value, hasFieldsetAncestor: Boolean(f.elements.funding_json.closest("fieldset")) }); })()'
+        )
+        cdp._evaluate_script(page, 'document.querySelector("[data-manual-submit]").click(); "clicked"')
+        post_submit = poll(
+            '(() => { const rec = window.TicketboxManualDrafts?.read("3".repeat(32)); '
+            'if (!rec || !document.body.textContent.includes("金额格式不正确")) return ""; '
+            'const part = JSON.parse(rec.values.funding_json)[0]; '
+            'return (part.account_amount === "" && part.legacy_unconfirmed_account_amount === "12.00") ? "empty_snapshot_422" : "bad"; })()'
+        )
+        return {
+            "submittedPreserved": sub_val == "true",
+            "explicitRestored": exp_val,
+            "r27RecoveredAfterNoteEdit": r27_recovered,
+            "legacyUnlocked": json.loads(leg_val),
+            "postSubmit": post_submit,
+        }
+    finally:
+        cdp._stop_edge(proc, page=page, browser_endpoint=browser_ep)
+
+
+def test_j3_real_edge_legacy_cross_currency_draft_sanitizes_after_web_lock_unlock(
+    installed_web: _InstalledWeb, tmp_path: Path
+) -> None:
+    session_token = _connect_local_session(
+        installed_web, ledger_id=installed_web.shared_ledger_id, next_url="/web/expenses/new"
+    )
+    with SessionLocal() as db:
+        resolve_write_capability(db)
+        fund = FinancialAccount(
+            tenant_id=installed_web.shared_ledger_id,
+            owner_account_id=installed_web.installation_account_id,
+            visibility="ledger",
+            name="人民币卡",
+            kind="bank",
+            currency_code="CNY",
+            balance_known=True,
+            opening_date=date(2026, 1, 1),
+            opening_source="期初",
+        )
+        db.add(fund)
+        db.flush()
+        db.add(
+            AccountMovement(
+                tenant_id=installed_web.shared_ledger_id,
+                account_id=fund.id,
+                event_public_id=fund.public_id,
+                component_id="opening",
+                kind="opening",
+                amount_minor=50_000,
+                home_amount_cents=50_000,
+                home_currency_code="CNY",
+                occurred_on=date(2026, 1, 1),
+                note="期初",
+                actor_account_id=installed_web.installation_account_id,
+            )
+        )
+        db.commit()
+        fund_id, fund_pub, fund_ver = fund.id, fund.public_id, fund.row_version
+
+    edge = browser_runtime._discover_database_browser()
+    cdp = browser_runtime._edge_cdp()
+    initial_path = f"/web/expenses/new?ledger_id={installed_web.shared_ledger_id}"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+        @app.get("/__test_j3_legacy_funding_session")
+        def _test_j3_session():
+            resp = Response(status_code=303, headers={"Location": initial_path})
+            set_session_cookie(resp, session_token)
+            return resp
+
+        with (
+            patch.dict(os.environ, {"XPJ_EXTRA_LOOPBACK_HOSTS": f"127.0.0.1:{port}"}),
+            patch("app.main.start_fx_rate_scheduler", return_value=None),
+        ):
+            server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+            thread = threading.Thread(target=lambda: server.run(sockets=[listener]), daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 10
+                while not server.started and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                result = _run_edge_legacy_funding_unlock_probe(
+                    edge, cdp, tmp_path / "edge-j3-legacy", port, fund_pub, fund_ver
+                )
+            finally:
+                app.routes[:] = [r for r in app.routes if getattr(r, "path", "") != "/__test_j3_legacy_funding_session"]
+                server.should_exit = True
+                thread.join(timeout=5)
+
+    assert result == {
+        "submittedPreserved": True,
+        "explicitRestored": "86.40|86.40",
+        "r27RecoveredAfterNoteEdit": "86.40|86.40|true|true",
+        "legacyUnlocked": {"raw": "", "input": "", "hasFieldsetAncestor": True},
+        "postSubmit": "empty_snapshot_422",
+    }
+    with SessionLocal() as db:
+        expenses = db.scalars(select(Expense).where(Expense.tenant_id == installed_web.shared_ledger_id)).all()
+        movements = db.scalars(select(AccountMovement).where(AccountMovement.account_id == fund_id)).all()
+        assert expenses == []
+        assert len(movements) == 1 and movements[0].kind == "opening"

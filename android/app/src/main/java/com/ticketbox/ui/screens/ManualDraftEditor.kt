@@ -37,6 +37,7 @@ data class ManualExpenseSheetDraft(
     val timeFormJson: String? = null,
     val fundingJson: String = "[]",
     val categoryChoice: String? = null,
+    val manualCategorySelected: Boolean = categoryChoice == "manual",
     val clientRef: String = UUID.randomUUID().toString(),
     val edited: Boolean = false,
     val homeCurrency: CurrencyCode = currency,
@@ -48,13 +49,25 @@ internal fun ManualExpenseSheetInitials.toDraft(currency: CurrencyCode) = Manual
     timeFormJson, fundingJson, categoryChoice,
 )
 
-internal fun ManualExpenseSheetDraft.nextFunding(accounts: List<FinancialAccount>): String {
+internal fun ManualExpenseSheetDraft.nextFunding(accounts: List<FinancialAccount>, fromCache: Boolean = false): String {
+    if (fromCache) return "[]"
     val row = fundingInputAdapter.fromJson(fundingJson)?.singleOrNull() ?: return "[]"
-    val account = accounts.firstOrNull { it.publicId == row.accountId && !it.archived && it.creditKind != "one_off" &&
-        it.currencyCode == row.accountCurrency && row.expenseCurrency == currency.storageKey } ?: return "[]"
+    val account = accounts.firstOrNull {
+        it.publicId == row.accountId && !it.archived && it.creditKind != "one_off" &&
+            it.rowVersion > row.accountVersion && it.currencyCode == row.accountCurrency &&
+            row.expenseCurrency == currency.storageKey
+    } ?: return "[]"
     return fundingInputAdapter.toJson(listOf(row.copy(componentId = UUID.randomUUID().toString(), accountVersion = account.rowVersion,
         accountName = account.name, expenseAmount = "", accountAmount = "", includedInOpening = false)))
 }
+
+internal fun resolveContinuedFunding(
+    continueRequested: Boolean,
+    pendingSync: Boolean,
+    draft: ManualExpenseSheetDraft?,
+    accounts: List<FinancialAccount>,
+    fromCache: Boolean = false,
+): String = if (continueRequested && !pendingSync && draft != null) draft.nextFunding(accounts, fromCache) else "[]"
 
 internal class ManualDraftEditor(initial: ManualExpenseSheetDraft) {
     var value by mutableStateOf(initial)
@@ -63,14 +76,49 @@ internal class ManualDraftEditor(initial: ManualExpenseSheetDraft) {
         value = value.change().copy(edited = true)
     }
 
+    fun detachClientRef(nextRef: String = UUID.randomUUID().toString()) {
+        value = value.copy(clientRef = nextRef, edited = true)
+    }
+
+    fun selectCategory(selected: String) {
+        edit {
+            copy(
+                category = selected,
+                manualCategorySelected = true,
+                categoryChoice = if (categoryChoice == "one_off") "one_off" else "manual",
+            )
+        }
+    }
+
+    fun toggleCategoryOneOff(oneOff: Boolean) {
+        edit {
+            copy(categoryChoice = if (oneOff) "one_off" else if (manualCategorySelected) "manual" else null)
+        }
+    }
+
     fun pickRecent(picked: com.ticketbox.domain.model.RecentMerchant) {
-        edit { copy(merchant = picked.merchant, category = picked.category, categoryChoice = categoryChoice.takeIf { it == "one_off" }) }
+        edit {
+            if (picked.category.isBlank()) {
+                copy(merchant = picked.merchant, category = if (manualCategorySelected) category else DEFAULT_EXPENSE_CATEGORIES.first())
+            } else {
+                copy(
+                    merchant = picked.merchant,
+                    category = picked.category,
+                    manualCategorySelected = false,
+                    categoryChoice = categoryChoice.takeIf { it == "one_off" },
+                )
+            }
+        }
     }
 
     fun startNext(funding: String, home: CurrencyCode) {
-        value = ManualExpenseSheetInitials(merchant = value.merchant, category = value.category,
-            fundingJson = funding, categoryChoice = if (value.categoryChoice == "one_off") "manual" else value.categoryChoice)
-            .toDraft(value.currency).copy(edited = true, homeCurrency = home)
+        val oneOff = value.categoryChoice == "one_off"
+        value = ManualExpenseSheetInitials(
+            merchant = value.merchant,
+            category = if (oneOff) DEFAULT_EXPENSE_CATEGORIES.first() else value.category,
+            fundingJson = funding,
+            categoryChoice = null,
+        ).toDraft(value.currency).copy(edited = true, homeCurrency = home)
     }
 }
 

@@ -195,14 +195,21 @@
         showCleanupConfirmation();
     }
 
-    document.querySelectorAll("[data-copy-server-url], [data-copy-pairing-code], [data-copy-pairing-handoff]").forEach(function (button) {
+    var copyButtons = Array.from(document.querySelectorAll("[data-copy-server-url], [data-copy-pairing-code], [data-copy-pairing-handoff]"));
+    var copyAttempt = 0;
+    copyButtons.forEach(function (button) {
+        button.dataset.idleLabel = button.textContent;
         button.addEventListener("click", async function () {
+            var attempt = ++copyAttempt;
+            copyButtons.forEach(function (item) {
+                item.textContent = item === button ? "正在复制…" : (item.dataset.idleLabel || item.textContent);
+            });
             var value = button.dataset.copyServerUrl || button.dataset.copyPairingCode || button.dataset.copyPairingHandoff || "";
             try {
                 await navigator.clipboard.writeText(value);
-                button.textContent = "已复制";
+                if (attempt === copyAttempt) button.textContent = "已复制";
             } catch (_) {
-                button.textContent = "请手动复制";
+                if (attempt === copyAttempt) button.textContent = "请手动复制";
             }
         });
     });

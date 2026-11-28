@@ -34,6 +34,7 @@ import com.ticketbox.ui.screens.ledger.LedgerToolsSheetActions
 import com.ticketbox.ui.screens.ledger.LedgerToolsSheetState
 import com.ticketbox.viewmodel.LedgerMonthsLoadState
 import com.ticketbox.viewmodel.LedgerUiState
+import kotlinx.coroutines.flow.first
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -112,14 +113,24 @@ private fun LedgerManualSheetHost(
     }
     val binding = state.sessionBindingKey
     val session = rememberSaveable(binding, saver = LedgerManualEntrySession.saver(binding)) { LedgerManualEntrySession(binding) }
+    val fundsRepository = LocalFundsRepository.current
     session.invalidateIfChanged(state.ledgerCurrency)
     LaunchedEffect(state.manualCreateResult) {
         val receipt = state.manualCreateResult ?: return@LaunchedEffect
         chromeState.lastManualCreation = receipt
-        if (session.accepted(receipt.clientRef)) {
-            chromeState.showManualSheet = session.continued
-            actions.onManualCreateSettled()
-        }
+        val draftBeforeAccept = session.editor?.value
+        val resolvedFunding = if (session.continueRequested && !receipt.pendingSync && draftBeforeAccept != null && fundsRepository != null) {
+            val access = fundsRepository.access().first()
+            if (access != null) {
+                fundsRepository.reads.accounts(access.binding).fold(
+                    onSuccess = { read -> resolveContinuedFunding(true, receipt.pendingSync, draftBeforeAccept, read.value, read.fromCache) },
+                    onFailure = { "[]" },
+                )
+            } else "[]"
+        } else "[]"
+        val matchedCurrent = session.accepted(receipt, resolvedFunding)
+        if (matchedCurrent) chromeState.showManualSheet = session.continued
+        if (matchedCurrent || receipt.clientRef != null) actions.onManualCreateSettled()
     }
     if (!chromeState.showManualSheet) return
     val dismiss = {
@@ -168,8 +179,8 @@ private fun PreparedManualExpenseSheet(state: LedgerUiState, actions: LedgerScre
                     ledgerHomeCurrency = editor.value.homeCurrency, continued = session.continued,
                     errorMessage = state.manualCreateError?.asString()),
                 actions = ManualExpenseSheetActions(
-                    onCreate = { session.nextFunding = null; actions.onManualCreate(it) },
-                    onCreateAndContinue = { draft, funding -> session.nextFunding = funding; actions.onManualCreate(draft) },
+                    onCreate = { actions.onManualCreate(session.beginSubmit(it, continueEntry = false)) },
+                    onCreateAndContinue = { draft -> actions.onManualCreate(session.beginSubmit(draft, continueEntry = true)) },
                     onDiscard = { session.discard(); actions.onManualCreateSettled() },
                     onDismiss = onDismiss,
                 ),

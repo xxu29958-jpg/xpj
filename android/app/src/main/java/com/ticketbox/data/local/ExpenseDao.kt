@@ -390,6 +390,9 @@ interface ExpenseDao : BudgetReadProtectionDao, ExpenseFactQueryCacheDao, Expens
     @Query("SELECT id FROM expenses WHERE ledgerId = :ledgerId AND clientRef = :clientRef LIMIT 1")
     suspend fun localRowIdForClientRef(ledgerId: String, clientRef: String): Long?
 
+    @Query("SELECT * FROM expenses WHERE ledgerId = :ledgerId AND clientRef = :clientRef LIMIT 1")
+    suspend fun findByClientRef(ledgerId: String, clientRef: String): ExpenseEntity?
+
     @Insert
     suspend fun insert(expense: ExpenseEntity): Long
 
@@ -426,7 +429,12 @@ interface ExpenseDao : BudgetReadProtectionDao, ExpenseFactQueryCacheDao, Expens
             // the source of truth and would self-heal next sync, but the UI
             // shows the stale snapshot until then). Same-version writes are
             // allowed — identical token means identical server payload.
-            update(expense.withPreservedAccountingTime(existing).withPreservedStreamProjection(existing).copy(id = existing.id))
+            update(
+                expense
+                    .withPreservedAccountingTime(existing)
+                    .withPreservedStreamProjection(existing)
+                    .copy(id = existing.id, clientRef = expense.clientRef ?: existing.clientRef),
+            )
             return true
         }
         return false
@@ -467,7 +475,10 @@ interface ExpenseDao : BudgetReadProtectionDao, ExpenseFactQueryCacheDao, Expens
                 acceptedServerIds += serverId
             } else if (expense.rowVersion >= existing.rowVersion) {
                 // Same monotonic guard as upsertByServerIdForLedger.
-                updates += expense.withPreservedAccountingTime(existing).withPreservedStreamProjection(existing).copy(id = existing.id)
+                updates += expense
+                    .withPreservedAccountingTime(existing)
+                    .withPreservedStreamProjection(existing)
+                    .copy(id = existing.id, clientRef = expense.clientRef ?: existing.clientRef)
                 acceptedServerIds += serverId
             }
         }

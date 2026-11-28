@@ -19,6 +19,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.errors import AppError
 from app.routes._web_accounting_time import (
+    TIME_FIELDS,
     accounting_time_form_fields,
     parse_web_accounting_time,
     submitted_time_form_values,
@@ -42,13 +43,19 @@ from app.routes._web_expense_return_context import (
 )
 from app.routes._web_funding import funding_options, parse_funding
 from app.routes._web_manual_continue import (
+    MAX_WEB_GET_URL_LEN,
+    bounded_href,
+    bounded_web_redirect,
     carried_manual_query_values,
     manual_continue_error_json,
     manual_continue_success_response,
     post_create_return_fields,
     recurring_commitment_values,
+    request_origin_length,
+    resolve_manual_category_choice,
     submitted_manual_values,
     wants_inline_manual_continue,
+    wire_url_length,
 )
 from app.routes.web_common import (
     LocalOnly,
@@ -57,7 +64,6 @@ from app.routes.web_common import (
     _require_selected_ledger_write,
     _resolve_selected_ledger_id,
     _sidebar_counts,
-    _web_redirect,
     templates,
 )
 from app.schemas import ExpenseManualCreateRequest
@@ -70,15 +76,254 @@ from app.services.currency_common import (
 from app.services.expense_service import (
     create_manual_expense,
     list_recent_merchants,
-    read_manual_creation_receipt,
     resolve_expense,
 )
 from app.services.ledger_calendar_service import current_calendar
-from app.services.manual_expense_draft_presenter import manual_creation_ack, manual_draft_scope
+from app.services.manual_expense_draft_presenter import (
+    manual_creation_ack,
+    manual_draft_scope,
+    manual_receipt_check_payload,
+    manual_request_fingerprint,
+    read_manual_receipt_with_fingerprint,
+)
 from app.services.time_service import now_utc
 from app.tenants import AuthContext
 
 router = APIRouter(prefix="/web/expenses", tags=["web"])
+
+
+def _reconstruct_saved_manual_payload(
+    db: Session,
+    *,
+    auth: AuthContext,
+    selected_id: str,
+    client_ref: str,
+    saved: dict[str, object],
+) -> ExpenseManualCreateRequest:
+    time_fields = (
+        {name: str(saved[name]) for name in TIME_FIELDS if name in saved}
+        if any(name in saved for name in TIME_FIELDS)
+        else None
+    )
+    choice = str(saved.get("category_choice") or "").strip() or None
+    currency_code = str(saved.get("currency_code") or "")
+    payload = _manual_expense_payload(
+        amount_major=str(saved.get("amount_major") or ""),
+        currency_code=currency_code,
+        merchant=str(saved.get("merchant") or ""),
+        category=str(saved.get("category") or ""),
+        note=str(saved.get("note") or ""),
+        spent_at=str(saved.get("spent_at") or ""),
+        client_ref=client_ref,
+        home_currency=str(saved.get("home_currency_code") or ""),
+        time_fields=time_fields,
+        category_choice=choice,
+    )
+    payload.funding = parse_funding(
+        db,
+        ledger_id=selected_id,
+        actor_account_id=auth.account_id,
+        raw=str(saved.get("funding_json") or "[]"),
+        currency_code=currency_code,
+    )
+    return payload
+
+
+def _verify_saved_manual_draft_values(
+    db: Session,
+    *,
+    auth: AuthContext,
+    selected_id: str,
+    client_ref: str,
+    raw_draft_values: str | None,
+    stored_fingerprint: str | None,
+) -> str:
+    if not stored_fingerprint or not raw_draft_values:
+        return "unproven"
+    try:
+        saved = json.loads(raw_draft_values)
+    except ValueError:
+        return "unproven"
+    if not isinstance(saved, dict):
+        return "unproven"
+    try:
+        payload = _reconstruct_saved_manual_payload(
+            db, auth=auth, selected_id=selected_id, client_ref=client_ref, saved=saved
+        )
+    except AppError as exc:
+        return "conflict" if exc.status_code == 422 else "unproven"
+    except (ValidationError, InvalidOperation):
+        return "conflict"
+    return "matched" if manual_request_fingerprint(payload) == stored_fingerprint else "conflict"
+
+
+def _manual_receipt_display_fields(receipt) -> dict[str, object]:
+    if not receipt:
+        return {"receipt_amount": None, "receipt_original": None, "receipt_date": None}
+    return {
+        "receipt_amount": minor_amount_label(receipt.amount_cents, receipt.home_currency)
+        if receipt.amount_cents is not None
+        else None,
+        "receipt_original": minor_amount_label(receipt.original_amount_minor, receipt.original_currency_code)
+        if receipt.original_amount_minor is not None
+        else None,
+        "receipt_date": receipt.accounting_time.accounting_date if receipt.accounting_time else None,
+    }
+
+
+_MAX_RESULT_RETRY_URL_LEN = MAX_WEB_GET_URL_LEN
+
+
+def _resolve_receipt_view_state(receipt, check_status: str) -> str:
+    if not receipt:
+        return "missing"
+    if check_status == "conflict":
+        return "conflict"
+    if check_status != "matched":
+        return "unproven"
+    return "matched"
+
+
+def _request_origin_length(request: Request) -> int:
+    return request_origin_length(request)
+
+
+def _wire_url_len(href: str, *, origin_len: int) -> int:
+    return wire_url_length(href, origin_len=origin_len)
+
+
+def _bounded_href(href: str, fallback: str, *, origin_len: int) -> str:
+    return bounded_href(href, fallback, origin_len=origin_len)
+
+
+def _compact_draft_scope(raw_draft_scope: str) -> str:
+    return json.dumps(json.loads(raw_draft_scope), ensure_ascii=False, separators=(",", ":"))
+
+
+def _build_result_retry_href(
+    verify_href: str,
+    *,
+    origin_len: int,
+    selected_id: str,
+    client_ref: str,
+    draft_scope: str,
+    draft_values: str | None,
+) -> str:
+    from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+
+    parts = urlsplit(verify_href)
+    compact_scope = _compact_draft_scope(draft_scope)
+    base_pairs = [("client_ref", client_ref), ("draft_scope", compact_scope)]
+    encoded_existing = quote(parts.query, safe="=&%+-._~")
+    base_query = f"{encoded_existing}&{urlencode(base_pairs)}" if encoded_existing else urlencode(base_pairs)
+    base_url = urlunsplit((parts.scheme, parts.netloc, parts.path, base_query, ""))
+    if _wire_url_len(base_url, origin_len=origin_len) > _MAX_RESULT_RETRY_URL_LEN:
+        min_query = urlencode([("ledger_id", selected_id), *base_pairs])
+        base_url = urlunsplit((parts.scheme, parts.netloc, parts.path, min_query, ""))
+    if _wire_url_len(base_url, origin_len=origin_len) > _MAX_RESULT_RETRY_URL_LEN:
+        ledger_only = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode([("ledger_id", selected_id)]), ""))
+        return ledger_only if _wire_url_len(ledger_only, origin_len=origin_len) <= _MAX_RESULT_RETRY_URL_LEN else parts.path
+    if not draft_values:
+        return base_url
+    sep = "&" if urlsplit(base_url).query else ""
+    candidate = f"{base_url}{sep}{urlencode([('draft_values', draft_values)])}"
+    return candidate if _wire_url_len(candidate, origin_len=origin_len) <= _MAX_RESULT_RETRY_URL_LEN else base_url
+
+
+def _render_manual_expense_result(
+    request: Request,
+    db: Session,
+    *,
+    client_ref: str,
+    draft_scope: str,
+    draft_values: str | None,
+    ledger_id: str | None,
+    return_context: ExpenseReturnContext,
+) -> HTMLResponse:
+    from urllib.parse import urlencode as _urlencode_q
+
+    options = _list_ledger_options(db)
+    selected_id = _resolve_selected_ledger_id(db, ledger_id, options, request=request)
+    auth = require_draft_binding(db, request, ledger_id=selected_id, draft_scope=draft_scope)
+    receipt, stored_fp = read_manual_receipt_with_fingerprint(
+        db, tenant_id=selected_id, device_id=auth.device_id, client_ref=client_ref
+    )
+    # A legacy current fact is a navigation target, never a substitute receipt.
+    current = resolve_expense(db, selected_id, f"local:{client_ref}", device_id=auth.device_id)
+    origin = return_context.as_kwargs()
+    origin_len = _request_origin_length(request)
+    canonical_scope = json.loads(draft_scope)
+    compact_scope = json.dumps(canonical_scope, ensure_ascii=False, separators=(",", ":"))
+    verify_href = _bounded_href(
+        flow_href("/web/expenses/new/result", ledger_id=selected_id, **origin),
+        flow_href("/web/expenses/new/result", ledger_id=selected_id),
+        origin_len=origin_len,
+    )
+    original_href = _bounded_href(
+        flow_href("/web/expenses/new", ledger_id=selected_id, **origin) + "#manual-" + client_ref,
+        flow_href("/web/expenses/new", ledger_id=selected_id) + "#manual-" + client_ref,
+        origin_len=origin_len,
+    )
+    check_status = _verify_saved_manual_draft_values(
+        db,
+        auth=auth,
+        selected_id=selected_id,
+        client_ref=client_ref,
+        raw_draft_values=draft_values,
+        stored_fingerprint=stored_fp,
+    )
+    view_state = _resolve_receipt_view_state(receipt, check_status)
+    return_to_draft = view_state != "matched"
+    default_return_href = _bounded_href(
+        return_href(ledger_id=selected_id, default_path="/web/confirmed", **origin),
+        f"/web/confirmed?{_urlencode_q({'ledger_id': selected_id})}",
+        origin_len=origin_len,
+    )
+    default_return_label = return_label(return_context.return_to, default="返回流水")
+    detail_href = (
+        _bounded_href(
+            flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id, **origin),
+            flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id),
+            origin_len=origin_len,
+        )
+        if current
+        else None
+    )
+    retry_href = _build_result_retry_href(
+        verify_href,
+        origin_len=origin_len,
+        selected_id=selected_id,
+        client_ref=client_ref,
+        draft_scope=compact_scope,
+        draft_values=draft_values,
+    )
+    context = _base_ctx(request, db=db, options=options, selected_ledger_id=selected_id, page_title="保存结果")
+    context.update(_manual_receipt_display_fields(receipt))
+    context.update({
+        "receipt": receipt,
+        "receipt_conflict": view_state == "conflict",
+        "receipt_view_state": view_state,
+        "manual_result_retry_href": retry_href,
+        "manual_receipt_check": (
+            manual_receipt_check_payload(
+                status=check_status,
+                verify_href=verify_href,
+                original_href=original_href,
+                return_href=default_return_href,
+                return_label=default_return_label,
+                checked_values=draft_values or "",
+                request_fingerprint=stored_fp,
+            )
+            if receipt
+            else None
+        ),
+        "manual_draft_ack": manual_creation_ack(canonical_scope, client_ref, receipt) if receipt else None,
+        "manual_detail_href": detail_href,
+        "task_return_href": original_href if return_to_draft else default_return_href,
+        "task_return_label": "返回原稿" if return_to_draft else default_return_label,
+    })
+    return templates.TemplateResponse(request=request, name="expense_manual_result.html", context=context,
+        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/new/result", response_class=HTMLResponse, include_in_schema=False)
@@ -86,32 +331,45 @@ def web_manual_expense_result(
     request: Request,
     client_ref: str = Query(pattern="^[0-9a-f]{32}$"),
     draft_scope: str = Query(),
+    draft_values: str | None = Query(default=None),
     ledger_id: str | None = None,
     return_context: ExpenseReturnContext = Depends(expense_return_query_context),
     _local: None = LocalOnly,
     db: Session = Depends(get_db),
 ) -> HTMLResponse:
-    options = _list_ledger_options(db)
-    selected_id = _resolve_selected_ledger_id(db, ledger_id, options, request=request)
-    auth = require_draft_binding(db, request, ledger_id=selected_id, draft_scope=draft_scope)
-    receipt = read_manual_creation_receipt(db, tenant_id=selected_id, device_id=auth.device_id, client_ref=client_ref)
-    # A legacy current fact is a navigation target, never a substitute receipt.
-    current = resolve_expense(db, selected_id, f"local:{client_ref}", device_id=auth.device_id)
-    origin = return_context.as_kwargs()
-    original_href = flow_href("/web/expenses/new", ledger_id=selected_id, **origin) + "#manual-" + client_ref
-    context = _base_ctx(request, db=db, options=options, selected_ledger_id=selected_id, page_title="保存结果")
-    context.update({
-        "receipt": receipt,
-        "receipt_amount": minor_amount_label(receipt.amount_cents, receipt.home_currency) if receipt and receipt.amount_cents is not None else None,
-        "receipt_original": minor_amount_label(receipt.original_amount_minor, receipt.original_currency_code) if receipt and receipt.original_amount_minor is not None else None,
-        "receipt_date": receipt.accounting_time.accounting_date if receipt and receipt.accounting_time else None,
-        "manual_draft_ack": manual_creation_ack(json.loads(draft_scope), client_ref, receipt) if receipt else None,
-        "manual_detail_href": flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id, **origin) if current else None,
-        "task_return_href": return_href(ledger_id=selected_id, default_path="/web/confirmed", **origin) if receipt else original_href,
-        "task_return_label": return_label(return_context.return_to, default="返回流水") if receipt else "返回原稿",
-    })
-    return templates.TemplateResponse(request=request, name="expense_manual_result.html", context=context,
-        headers={"Cache-Control": "no-store"})
+    return _render_manual_expense_result(
+        request,
+        db,
+        client_ref=client_ref,
+        draft_scope=draft_scope,
+        draft_values=draft_values,
+        ledger_id=ledger_id,
+        return_context=return_context,
+    )
+
+
+@router.post("/new/result", response_class=HTMLResponse, include_in_schema=False)
+def web_manual_expense_result_post(
+    request: Request,
+    client_ref: str = Form(pattern="^[0-9a-f]{32}$"),
+    draft_scope: str = Form(),
+    draft_values: str | None = Form(default=None),
+    csrf_token: str = Form(default=""),
+    ledger_id: str | None = None,
+    return_context: ExpenseReturnContext = Depends(expense_return_query_context),
+    _local: None = LocalOnly,
+    db: Session = Depends(get_db),
+) -> HTMLResponse:
+    _ = csrf_token
+    return _render_manual_expense_result(
+        request,
+        db,
+        client_ref=client_ref,
+        draft_scope=draft_scope,
+        draft_values=draft_values,
+        ledger_id=ledger_id,
+        return_context=return_context,
+    )
 
 
 def _manual_expense_context(
@@ -125,6 +383,7 @@ def _manual_expense_context(
     values: dict[str, str] | None = None,
     client_ref: str | None = None,
     error: str | None = None,
+    error_code: str = "",
     draft_result: str = "",
     review_expense_id: int | None = None,
     return_context: ExpenseReturnContext | None = None,
@@ -156,7 +415,8 @@ def _manual_expense_context(
         "return_payment_expense_id",
         "return_filter", "return_page", "return_tag", "return_query", "return_category", "return_home_currency_code",
     ):
-        return_fields.setdefault(name, origin.get(name, ""))
+        return_fields.setdefault(name, "")
+    origin_len = _request_origin_length(request)
     context.update(
         {
             "category_options": list_ledger_category_options(
@@ -175,23 +435,36 @@ def _manual_expense_context(
             "form_device_public_id": form_device_public_id,
             "manual_draft_scope": manual_draft_scope(db, _session_writer_auth(request, selected_id)),
             "manual_draft_result": draft_result,
+            "manual_draft_error_code": error_code,
             "funding_accounts": funding_options(db, _session_writer_auth(request, selected_id)),
             "recent_merchants": list_recent_merchants(db, selected_id),
             "max_upload_size_bytes": get_settings().max_upload_size_bytes,
             "manual_review_href": (
-                flow_href(
-                    f"/web/expenses/{review_expense_id}/edit",
-                    ledger_id=selected_id,
-                    **replace(return_context or ExpenseReturnContext(), return_payment_expense_id=str(review_expense_id)).as_kwargs(),
+                _bounded_href(
+                    flow_href(
+                        f"/web/expenses/{review_expense_id}/edit",
+                        ledger_id=selected_id,
+                        **replace(return_context or ExpenseReturnContext(), return_payment_expense_id=str(review_expense_id)).as_kwargs(),
+                    ),
+                    flow_href(f"/web/expenses/{review_expense_id}/edit", ledger_id=selected_id),
+                    origin_len=origin_len,
                 )
                 if type(review_expense_id) is int and review_expense_id > 0 else None
             ),
             "spent_at": current_values.get("spent_at", time_values["wall_time"] if time_values else ""),
             "values": current_values,
             "edit_return_fields": return_fields,
-            "manual_create_href": flow_href("/web/expenses/new", ledger_id=selected_id, **origin),
+            "manual_create_href": _bounded_href(
+                flow_href("/web/expenses/new", ledger_id=selected_id, **origin),
+                flow_href("/web/expenses/new", ledger_id=selected_id),
+                origin_len=origin_len,
+            ),
             "edit_return_href": (
-                return_href(ledger_id=selected_id, default_path="/web/confirmed", **origin)
+                _bounded_href(
+                    return_href(ledger_id=selected_id, default_path="/web/confirmed", **origin),
+                    f"/web/confirmed?ledger_id={selected_id}",
+                    origin_len=origin_len,
+                )
                 if return_fields else f"/web/confirmed?ledger_id={selected_id}"
             ),
             "edit_return_label": return_label(origin.get("return_to", ""), default="返回流水"),
@@ -330,7 +603,7 @@ def web_manual_expense_new(
             form_ledger_id=selected_id,
             form_device_public_id=auth.device_public_id,
             values={
-                **carried_manual_query_values(request),
+                **carried_manual_query_values(request, db, selected_id=selected_id, auth=auth),
                 **recurring_commitment_values(db, selected_id, return_context),
             },
             return_context=return_context,
@@ -361,6 +634,7 @@ def _manual_create_error_response(
     return_context: ExpenseReturnContext,
 ) -> Response:
     message, status_code, draft_result = _manual_expense_failure(exc)
+    error_code = exc.error if isinstance(exc, AppError) else ""
     review_id = (
         (exc.details or {}).get("expense_id")
         if isinstance(exc, AppError) and exc.error == "manual_create_original_requires_review"
@@ -377,7 +651,11 @@ def _manual_create_error_response(
             else None
         )
         return manual_continue_error_json(
-            message=message, status_code=status_code, draft_result=draft_result, review_href=review_href
+            message=message,
+            status_code=status_code,
+            draft_result=draft_result,
+            review_href=review_href,
+            error_code=error_code,
         )
     return templates.TemplateResponse(
         request=request,
@@ -390,6 +668,7 @@ def _manual_create_error_response(
             values=values,
             client_ref=client_ref,
             error=message,
+            error_code=error_code,
             form_ledger_id=ledger_id,
             form_device_public_id=expected_device_public_id,
             draft_result=draft_result,
@@ -412,6 +691,10 @@ def web_manual_expense_create(
     merchant: str = Form(default=""),
     category: str = Form(default=""),
     category_choice: str | None = Form(default=None),
+    category_manual: str = Form(default=""),
+    category_initial: str = Form(default=""),
+    category_one_off: str = Form(default=""),
+    category_one_off_present: str = Form(default=""),
     spent_at: str = Form(default=""),
     note: str = Form(default=""),
     funding_json: str = Form(default="[]"),
@@ -425,9 +708,19 @@ def web_manual_expense_create(
     options = _list_ledger_options(db)
     selected_id = _resolve_selected_ledger_id(db, ledger_id or None, options, request=request)
     auth = _session_writer_auth(request, selected_id)
+    effective_category_choice, manual_flag, initial_cat = resolve_manual_category_choice(
+        category=category,
+        category_initial=category_initial,
+        category_choice=category_choice,
+        category_manual=category_manual,
+        category_one_off=category_one_off,
+        category_one_off_present=category_one_off_present,
+        inline_continue=wants_inline_manual_continue(request, after_save),
+    )
     values = submitted_manual_values(
         amount_major=amount_major, currency_code=currency_code, home_currency_code=home_currency_code,
-        merchant=merchant, category=category, category_choice=category_choice, spent_at=spent_at,
+        merchant=merchant, category=category, category_choice=effective_category_choice,
+        category_manual=manual_flag, category_initial=initial_cat, spent_at=spent_at,
         note=note, funding_json=funding_json, time_fields=time_fields,
     )
     try:
@@ -436,7 +729,7 @@ def web_manual_expense_create(
         payload = _manual_expense_payload(
             amount_major=amount_major, currency_code=currency_code, merchant=merchant,
             category=category, note=note, spent_at=spent_at, client_ref=client_ref,
-            home_currency=home_currency_code, time_fields=time_fields, category_choice=category_choice,
+            home_currency=home_currency_code, time_fields=time_fields, category_choice=effective_category_choice,
         )
         payload.funding = parse_funding(
             db, ledger_id=auth.ledger_id, actor_account_id=auth.account_id, raw=funding_json, currency_code=currency_code
@@ -454,6 +747,12 @@ def web_manual_expense_create(
         return manual_continue_success_response(
             request, db, auth=auth, selected_id=selected_id, created=created, client_ref=client_ref,
             currency_code=currency_code, merchant=merchant, category=category,
-            category_choice=category_choice, return_fields=return_fields,
+            category_choice=effective_category_choice, return_fields=return_fields,
         )
-    return _web_redirect(f"/web/expenses/{created.id}/edit", selected_id, **return_fields)
+    min_return = {"return_to": return_fields["return_to"]} if return_fields.get("return_to") else {}
+    return bounded_web_redirect(
+        f"/web/expenses/{created.id}/edit",
+        selected_id,
+        origin_len=_request_origin_length(request),
+        params_candidates=[return_fields, min_return],
+    )

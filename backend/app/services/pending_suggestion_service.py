@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass, field
 from typing import TypeAlias, cast
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.errors import AppError
@@ -104,6 +104,26 @@ def record_category_choice(db: Session, *, expense: Expense, previous_category: 
             actor_account_id=actor_account_id, category_intent=choice)
 
 
+def _sync_one_off_category_retention(
+    db: Session, *, expense: Expense, recorded: LedgerLearningEvent, category_intent: str | None,
+) -> None:
+    db.execute(
+        update(LedgerLearningEvent)
+        .where(
+            LedgerLearningEvent.tenant_id == expense.tenant_id,
+            LedgerLearningEvent.subject_kind == "expense",
+            LedgerLearningEvent.subject_id == expense.id,
+            LedgerLearningEvent.signal_type == CATEGORY_SUGGESTION.decision_type,
+            LedgerLearningEvent.id != recorded.id,
+            LedgerLearningEvent.retention_days == 0,
+        )
+        .values(retention_days=CATEGORY_SUGGESTION.default_retention_days)
+    )
+    if category_intent == "one_off":
+        recorded.retention_days = 0
+    db.flush()
+
+
 def _record_manual_category_choice(db: Session, *, expense: Expense, previous_category: str | None,
         actor_account_id: int, category_intent: str | None) -> None:
     from app.services.learning_service._category_context import category_contexts
@@ -112,7 +132,7 @@ def _record_manual_category_choice(db: Session, *, expense: Expense, previous_ca
         LedgerLearningEvent.subject_kind == "expense", LedgerLearningEvent.subject_id == expense.id,
         LedgerLearningEvent.actor_account_id == actor_account_id,
         LedgerLearningEvent.signal_type == CATEGORY_SUGGESTION.decision_type).order_by(LedgerLearningEvent.id.desc()).limit(1))
-    record_event(db, EventDraft(tenant_id=expense.tenant_id, decision_id=None,
+    recorded = record_event(db, EventDraft(tenant_id=expense.tenant_id, decision_id=None,
         event_type="manual_override", subject_kind="expense", subject_id=expense.id, actor_account_id=actor_account_id,
         before_payload={"category": previous_category}, after_payload={"category": expense.category,
             "_algorithm_version": "manual-choice-v2", "_category_intent": category_intent,
@@ -122,6 +142,41 @@ def _record_manual_category_choice(db: Session, *, expense: Expense, previous_ca
             "_supersedes_event_public_id": previous.public_id if previous else None},
         signal_type=CATEGORY_SUGGESTION.decision_type,
         signal_marker=build_feedback_marker(CATEGORY_SUGGESTION.decision_type, {"category": expense.category})))
+    _sync_one_off_category_retention(db, expense=expense, recorded=recorded, category_intent=category_intent)
+
+
+def _apply_decision_specific_feedback(
+    db: Session,
+    *,
+    decision: AlgorithmDecision,
+    expense: Expense,
+    feedback: dict[str, object],
+    event_type: str,
+    source_was_edited: bool,
+    category_intent: str | None,
+) -> None:
+    if source_was_edited:
+        feedback["_selected_category"] = expense.category
+    if decision.decision_type == CATEGORY_SUGGESTION.decision_type:
+        feedback.update(
+            _category_feedback_context(
+                db, expense=expense, category_intent=category_intent, source_was_edited=source_was_edited
+            )
+        )
+    elif decision.decision_type == DUPLICATE_CANDIDATE.decision_type:
+        feedback["_relation"] = "same" if event_type == "accept" else "distinct"
+        feedback["_resolution"] = "no_financial_action"
+
+
+def _maybe_sync_category_decision_retention(
+    db: Session, *, decision: AlgorithmDecision, expense: Expense, recorded: LedgerLearningEvent, feedback: dict[str, object]
+) -> None:
+    if decision.decision_type != CATEGORY_SUGGESTION.decision_type:
+        return
+    intent = feedback.get("_category_intent")
+    _sync_one_off_category_retention(
+        db, expense=expense, recorded=recorded, category_intent=intent if isinstance(intent, str) else None
+    )
 
 
 def _category_feedback_context(db, *, expense, category_intent, source_was_edited):
@@ -178,15 +233,16 @@ def record_pending_suggestion_event(
         "_action_outcome": "committed", "_operation_key": operation_key,
         "_feedback_revision": int(_loads(previous.after_payload).get("_feedback_revision", 1)) + 1 if previous else 1,
         "_supersedes_event_public_id": previous.public_id if previous else None}
-    if source_was_edited:
-        feedback["_selected_category"] = expense.category
-    if decision.decision_type == CATEGORY_SUGGESTION.decision_type:
-        feedback.update(_category_feedback_context(db, expense=expense,
-            category_intent=category_intent, source_was_edited=source_was_edited))
-    if decision.decision_type == DUPLICATE_CANDIDATE.decision_type:
-        feedback["_relation"] = "same" if event_type == "accept" else "distinct"
-        feedback["_resolution"] = "no_financial_action"
-    record_event(
+    _apply_decision_specific_feedback(
+        db,
+        decision=decision,
+        expense=expense,
+        feedback=feedback,
+        event_type=event_type,
+        source_was_edited=source_was_edited,
+        category_intent=category_intent,
+    )
+    recorded_row = record_event(
         db,
         EventDraft(
             tenant_id=tenant_id,
@@ -200,6 +256,9 @@ def record_pending_suggestion_event(
             signal_type=decision.decision_type,
             signal_marker=marker,
         ),
+    )
+    _maybe_sync_category_decision_retention(
+        db, decision=decision, expense=expense, recorded=recorded_row, feedback=feedback
     )
     decision.output_payload = json.dumps({**payload, "_resolved_context": decision_context(expense, decision.decision_type, actor_account_id)}, ensure_ascii=False, sort_keys=True)
     _close_feedback_decision(decision, event_type)

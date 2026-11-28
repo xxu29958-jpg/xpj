@@ -327,8 +327,10 @@ class ExpenseRepository internal constructor(
     override suspend fun fetchSplitMembers(): Result<List<FamilyMember>> =
         detailRepository.fetchSplitMembers()
 
-    override suspend fun createManualExpense(draft: ExpenseDraft): Result<Expense> =
-        ledgerRepository.createManualExpense(draft)
+    override suspend fun createManualExpense(
+        draft: ExpenseDraft,
+        expectedBinding: LogicalSessionBinding?,
+    ): Result<Expense> = ledgerRepository.createManualExpense(draft, expectedBinding)
 
     override suspend fun applyConfirmedBatch(
         expenses: List<Expense>,

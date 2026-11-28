@@ -107,7 +107,7 @@
     function fetchFragmentHtml(url) {
       return fetch(url, { credentials: "same-origin", headers: { "Accept": "text/html" } })
         .then(function (res) {
-          if (!res.ok) throw Error("fragment_unavailable");
+          if (!res.ok || res.redirected) throw Error("fragment_unavailable");
           return res.text();
         });
     }
@@ -115,21 +115,37 @@
     function takeFragmentHtml(url) {
       const cached = prefetchedFragments.get(url);
       prefetchedFragments.delete(url);
-      return cached ? cached.catch(function () { return fetchFragmentHtml(url); }) : fetchFragmentHtml(url);
+      return cached ? cached.then(function (html) { return html === null ? fetchFragmentHtml(url) : html; }) : fetchFragmentHtml(url);
     }
 
     function prefetchFollowing(row) {
       const candidate = nextRow(row);
-      const url = candidate && candidate.getAttribute("data-fragment-url");
+      const url = withBatchIds(candidate && candidate.getAttribute("data-fragment-url"));
       if (!url || prefetchedFragments.has(url)) return;
       if (prefetchedFragments.size >= 4) prefetchedFragments.clear();
-      prefetchedFragments.set(url, fetchFragmentHtml(url));
+      prefetchedFragments.set(url, fetchFragmentHtml(url).catch(function () { return null; }));
     }
     const batchKey = window.location.pathname + window.location.search;
     const previousBatch = window.history.state?.expenseReviewBatch;
     const batchIds = previousBatch?.key === batchKey ? previousBatch.ids :
       [...document.querySelectorAll(".exp-row[data-expense-id]")].map(row => row.dataset.expenseId);
-    window.history.replaceState({...window.history.state, expenseReviewBatch: {key: batchKey, ids: batchIds}}, "");
+    let scopedBatchIds = previousBatch?.key === batchKey && Array.isArray(previousBatch.scopedIds)
+      ? previousBatch.scopedIds : null;
+
+    function withBatchIds(rawUrl) {
+      if (!rawUrl || !scopedBatchIds?.length) return rawUrl;
+      const parsed = new URL(rawUrl, window.location.href);
+      parsed.searchParams.set("return_batch_ids", scopedBatchIds.join(","));
+      return rawUrl.startsWith("/") ? parsed.pathname + parsed.search + parsed.hash : parsed.href;
+    }
+
+    function persistBatchState() {
+      window.history.replaceState(
+        {...window.history.state, expenseReviewBatch: {key: batchKey, ids: batchIds, scopedIds: scopedBatchIds}},
+        ""
+      );
+    }
+    persistBatchState();
 
     function releaseCurrent() {
       const released = reviewController?.dispose(); reviewController = null;
@@ -156,6 +172,8 @@
     function close() {
       if (submitting || reviewController?.hasUnretainedInput()) return;
       opening += 1;
+      scopedBatchIds = null;
+      persistBatchState();
       releaseCurrent();
       clearTaskAnchor();
       drawer.classList.remove("on");
@@ -273,9 +291,10 @@
       app.bindReviewFields(drawer);
       app.initCategoryChoices(drawer);
       app.initRecognizedEvents(drawer);
+      const activeIds = scopedBatchIds || batchIds;
       drawer.querySelectorAll("[data-review-position]").forEach(function (position) {
-        const index = batchIds.indexOf(activeExpenseId);
-        position.textContent = index < 0 ? "原核对任务" : "第 " + (index + 1) + " / " + batchIds.length + " 张";
+        const index = activeIds.indexOf(activeExpenseId);
+        position.textContent = index < 0 ? "原核对任务" : "第 " + (index + 1) + " / " + activeIds.length + " 张";
       });
       const image = drawer.querySelector(".product-drawer-receipt img");
       if (image) app.bindReceiptControls(drawer, image);
@@ -297,14 +316,19 @@
     // Fetch the edit fragment for a row and swap it into the open drawer. On a
     // fetch error fall back to the row's full-page edit link (unchanged
     // behaviour for the open action).
-    function openRow(row, resume = false) {
+    function openRow(row, resume = false, nextScopedIds = undefined) {
       if (!row || submitting || reviewController?.hasUnretainedInput()) return;
-      if (row === currentRow && drawer.classList.contains("on")) return;
+      if (row === currentRow && drawer.classList.contains("on") && !nextScopedIds) return;
       // 防御守卫（无当前生产者：批选不再挂 aria-disabled）：行链接被显式
       // 禁用时，程序化入口（review-keyboard 的 drawerApi.open）同样让路。
       if (row.getAttribute("aria-disabled") === "true") return;
-      const url = row.getAttribute("data-fragment-url");
-      if (!url) return;
+      const rawFragmentUrl = row.getAttribute("data-fragment-url");
+      if (!rawFragmentUrl) return;
+      if (nextScopedIds !== undefined) {
+        scopedBatchIds = nextScopedIds;
+        persistBatchState();
+      }
+      const url = withBatchIds(rawFragmentUrl);
       rememberFocus(row);
       releaseCurrent();
       if (!resume) clearTaskAnchor();
@@ -332,8 +356,9 @@
         .then(showFragment)
         .catch(function () {
           if (generation !== opening) return;
+          const fallbackHref = withBatchIds(row.getAttribute("href"));
           close();
-          window.location.href = row.getAttribute("href");
+          window.location.href = fallbackHref;
         });
     }
 
@@ -341,7 +366,7 @@
     // so the form picks up a fresh OCC token and cleared flags.
     function refetchCurrent() {
       if (!currentRow) { close(); return; }
-      const url = currentRow.getAttribute("data-fragment-url");
+      const url = withBatchIds(currentRow.getAttribute("data-fragment-url"));
       const generation = opening;
       return fetch(url, { credentials: "same-origin", headers: { "Accept": "text/html" } })
         .then(function (res) { return res.text(); })
@@ -420,10 +445,26 @@
       return container.querySelector(".exp-row-detail[data-fragment-url]");
     }
 
+    function nextInOrderedIds(rows, orderedIds, restrictToIds) {
+      const byId = new Map(rows.map(c => [c.dataset.expenseId, c]));
+      const current = orderedIds.indexOf(activeExpenseId);
+      for (let i = current + 1; i < orderedIds.length; i++) {
+        const hit = byId.get(orderedIds[i]);
+        if (hit) return hit;
+      }
+      if (restrictToIds) {
+        for (let i = 0; i < orderedIds.length; i++) {
+          const hit = byId.get(orderedIds[i]);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      return rows[0] || null;
+    }
+
     function nextRow(row) {
       const rows = [...document.querySelectorAll(".exp-row[data-expense-id]")].filter(container => rowLink(container) !== row);
-      const current = batchIds.indexOf(activeExpenseId);
-      const next = rows.find(container => batchIds.indexOf(container.dataset.expenseId) > current) || rows[0];
+      const next = scopedBatchIds ? nextInOrderedIds(rows, scopedBatchIds, true) : nextInOrderedIds(rows, batchIds, false);
       return next ? rowLink(next) : null;
     }
 
@@ -471,8 +512,9 @@
     function buildInlineConfirmationBanner(receiptHtml, receiptHref) {
       const parsed = new DOMParser().parseFromString(receiptHtml, "text/html");
       const receiptNode = parsed.querySelector("[data-expense-confirmation]");
-      const amount = receiptNode?.querySelector(".money-value")?.textContent.trim() || "";
-      const summary = receiptNode?.querySelector(".expense-confirmation-heading p")?.textContent.trim() || "";
+      if (!receiptNode) return null;
+      const amount = receiptNode.querySelector(".money-value")?.textContent.trim() || "";
+      const summary = receiptNode.querySelector(".expense-confirmation-heading p")?.textContent.trim() || "";
       const banner = document.createElement("aside");
       banner.className = "product-feedback product-feedback--success";
       banner.setAttribute("data-expense-confirmation", "");
@@ -489,27 +531,33 @@
     }
 
     async function advanceWithVerifiedReceipt(generation, following, receiptHtml, receiptHref) {
-      const nextUrl = following.getAttribute("data-fragment-url");
+      const banner = buildInlineConfirmationBanner(receiptHtml, receiptHref);
+      if (!banner) return false;
+      const nextUrl = withBatchIds(following.getAttribute("data-fragment-url"));
       const nextHtml = await takeFragmentHtml(nextUrl);
-      if (generation !== opening) return;
+      if (generation !== opening) return true;
       await releaseCurrent();
-      if (generation !== opening) return;
+      if (generation !== opening) return true;
       clearTaskAnchor();
       currentRow = following;
       activeExpenseId = following.closest(".exp-row")?.dataset.expenseId || following.dataset.expenseId;
       drawer.innerHTML = nextHtml;
-      drawer.prepend(buildInlineConfirmationBanner(receiptHtml, receiptHref));
+      drawer.prepend(banner);
       drawer.inert = false;
       markCurrent(following);
       following.setAttribute("aria-expanded", "true");
       bindFragment();
+      resyncRowConsumers();
       focusDrawer();
       prefetchFollowing(following);
+      return true;
     }
 
     function wireManualNextButton(following) {
       const button = drawer.querySelector("[data-confirmation-next]");
       if (!following || !button) return;
+      const fullLink = drawer.querySelector("[data-confirmation-next-link]");
+      if (fullLink) fullLink.hidden = true;
       button.hidden = false; button.onclick = () => openRow(following);
       const note = drawer.querySelector("[data-confirmation-next-note]");
       note.hidden = false; note.textContent = "这张已入账，接着核对下一张。";
@@ -529,41 +577,62 @@
 
     async function tryAdvanceFollowing(generation, following, followingPromise, html, nextHref) {
       const preloadedNext = await followingPromise;
-      if (preloadedNext === null) return false;
-      prefetchedFragments.set(following.getAttribute("data-fragment-url"), Promise.resolve(preloadedNext));
-      await advanceWithVerifiedReceipt(generation, following, html, nextHref);
-      return true;
+      if (preloadedNext === null || !new DOMParser().parseFromString(preloadedNext, "text/html").querySelector("[data-drawer-form]")) return false;
+      prefetchedFragments.set(withBatchIds(following.getAttribute("data-fragment-url")), Promise.resolve(preloadedNext));
+      return advanceWithVerifiedReceipt(generation, following, html, nextHref);
     }
 
-    async function showAccepted({next, values}) {
-      prefetchedFragments.clear();
+    function hasExpectedAcceptedRoot(html, confirmation) {
+      const selector = confirmation ? "[data-expense-confirmation]" : "[data-drawer-form]";
+      return Boolean(new DOMParser().parseFromString(html, "text/html").querySelector(selector));
+    }
+
+    function preloadRowFragment(row) {
+      const url = withBatchIds(row && row.getAttribute("data-fragment-url"));
+      return url ? takeFragmentHtml(url).catch(() => null) : Promise.resolve(null);
+    }
+
+    function resolveFollowingRow(following, html) {
+      const link = new DOMParser().parseFromString(html, "text/html").querySelector("[data-confirmation-next-link]");
+      if (!link) return null;
+      const match = link.getAttribute("href")?.match(/\/web\/expenses\/(\d+)\/edit\b/);
+      if (!match) return following;
+      const hit = [...document.querySelectorAll(".exp-row[data-expense-id]")].find(c => c.dataset.expenseId === match[1]);
+      return hit ? rowLink(hit) : null;
+    }
+
+    async function advanceConfirmedTarget(generation, following, followingPromise, html, nextHref) {
+      const targetRow = resolveFollowingRow(following, html);
+      if (!targetRow) return {advanced: false, targetRow: null};
+      const targetPromise = targetRow === following ? followingPromise : preloadRowFragment(targetRow);
+      return {advanced: await tryAdvanceFollowing(generation, targetRow, targetPromise, html, nextHref), targetRow};
+    }
+
+    async function showAccepted({next: rawNext, values}) {
+      const next = new URL(withBatchIds(rawNext.href), window.location.href);
       if (values.command_action === "reject") {
-        await releaseCurrent(); clearTaskAnchor(); window.location.assign(next.href); return;
+        prefetchedFragments.clear(); await releaseCurrent(); clearTaskAnchor(); window.location.assign(next.href); return;
       }
-      const generation = opening;
-      const confirmation = !["save", "keep"].includes(values.command_action);
-      const following = confirmation ? removeCurrentRow() : null;
-      const nextUrl = following && following.getAttribute("data-fragment-url");
-      const followingPromise = nextUrl ? takeFragmentHtml(nextUrl).catch(() => null) : Promise.resolve(null);
+      const generation = opening, confirmation = !["save", "keep"].includes(values.command_action);
+      const following = confirmation ? removeCurrentRow() : null, followingPromise = preloadRowFragment(following);
+      prefetchedFragments.clear();
       const url = new URL(next); url.searchParams.set("fragment", "1");
       try {
         const response = await fetch(url, {credentials: "same-origin", headers: {Accept: "text/html"}});
         if (!response.ok) throw Error("accepted_view_unavailable");
         const html = await response.text();
         if (generation !== opening) return;
-        if (!confirmation && !new DOMParser().parseFromString(html, "text/html").querySelector("[data-drawer-form]")) {
-          window.location.assign(next.href); return;
+        if (response.redirected || !hasExpectedAcceptedRoot(html, confirmation)) {
+          await releaseCurrent(); clearTaskAnchor(); window.location.assign(next.href); return;
         }
-        if (following && await tryAdvanceFollowing(generation, following, followingPromise, html, next.href)) return;
+        const step = confirmation ? await advanceConfirmedTarget(generation, following, followingPromise, html, next.href) : null;
+        if (step && step.advanced) return;
         await releaseCurrent();
         if (generation !== opening) return;
-        clearTaskAnchor();
-        drawer.innerHTML = html; bindFragment(); resyncRowConsumers(); focusDrawer();
+        clearTaskAnchor(); drawer.innerHTML = html; bindFragment(); resyncRowConsumers(); focusDrawer();
         if (!confirmation) { announceSavedFeedback(values); await refreshReviewRow(generation, values.command_action); return; }
-        wireManualNextButton(following);
-      } catch (_) {
-        if (generation === opening) renderAcceptedFallback(values, next.href);
-      }
+        wireManualNextButton(step.targetRow);
+      } catch (_) { if (generation === opening) renderAcceptedFallback(values, next.href); }
     }
 
     function announceSavedFeedback(values) {
@@ -703,13 +772,16 @@
         if (tag === "input" || tag === "button") return;
         if (e.target.closest && e.target.closest("[data-stop=true]")) return;
         e.preventDefault();
-        openRow(row);
+        openRow(row, false, null);
       });
     });
 
     // Exposed for review-keyboard.js (Arrow/Home/End focus navigation + Ctrl/⌘+Enter confirm).
     app.drawerApi = {
-      open: openRow,
+      open: function (row) { openRow(row, false, null); },
+      openBatch: function (row, ids) {
+        openRow(row, false, Array.isArray(ids) && ids.length ? ids.map(String) : null);
+      },
       close: close,
       isOpen: function () { return drawer.classList.contains("on"); },
       currentRow: function () { return currentRow; },

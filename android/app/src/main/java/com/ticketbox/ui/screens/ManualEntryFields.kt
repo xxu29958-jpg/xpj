@@ -51,29 +51,26 @@ internal fun ManualAmountMerchantFields(editor: ManualDraftEditor, state: Manual
 
 @Composable
 internal fun ManualCategoryFields(editor: ManualDraftEditor, categories: List<String>, fieldsEnabled: Boolean) {
-    val changeCategory: (String) -> Unit = { selected ->
-        editor.edit { copy(category = selected, categoryChoice = if (categoryChoice == "one_off") "one_off" else "manual") }
-    }
     ExpenseEditTextField(
         state = ExpenseEditTextFieldState(
             label = stringResource(R.string.ledger_manual_category_label),
             value = editor.value.category,
             enabled = fieldsEnabled,
         ),
-        onValueChange = changeCategory,
+        onValueChange = editor::selectCategory,
         modifier = Modifier.fillMaxWidth(),
     )
     ManualCategoryChoices(
         categories = categories,
         selectedCategory = editor.value.category,
         enabled = fieldsEnabled,
-        onCategoryChange = changeCategory,
+        onCategoryChange = editor::selectCategory,
     )
     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         Text(stringResource(R.string.category_single_use), modifier = Modifier.weight(1f))
         com.ticketbox.ui.components.AppSwitch(
             checked = editor.value.categoryChoice == "one_off",
-            onCheckedChange = { editor.edit { copy(categoryChoice = if (it) "one_off" else "manual") } },
+            onCheckedChange = editor::toggleCategoryOneOff,
             enabled = fieldsEnabled,
             contentDescription = stringResource(R.string.category_single_use),
             modifier = Modifier.testTag("manual-category-single-use"),

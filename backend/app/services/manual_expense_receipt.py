@@ -66,18 +66,27 @@ def _manual_receipt(row: ApiIdempotencyKey) -> ExpenseResponse:
         raise _manual_review_error(int(resource_id) if resource_id.isdecimal() else None) from exc
 
 
-def read_manual_creation_receipt(
+def read_manual_creation_receipt_and_fingerprint(
     db: Session, *, tenant_id: str, device_id: int, client_ref: str,
-) -> ExpenseResponse | None:
-    """Read the same command receipt for a bound Web acknowledgement; never infer one."""
+) -> tuple[ExpenseResponse | None, str | None]:
+    """Read the original command receipt together with its accepted request fingerprint."""
     row = db.scalar(select(ApiIdempotencyKey).where(
         ApiIdempotencyKey.tenant_id == tenant_id,
         ApiIdempotencyKey.idempotency_key == _manual_receipt_key(device_id, client_ref),
         ApiIdempotencyKey.status == "succeeded",
     ))
     if row is None:
-        return None
+        return None, None
     try:
-        return _manual_receipt(row)
+        return _manual_receipt(row), (row.request_fingerprint or None)
     except AppError:
-        return None
+        return None, None
+
+
+def read_manual_creation_receipt(
+    db: Session, *, tenant_id: str, device_id: int, client_ref: str,
+) -> ExpenseResponse | None:
+    """Read the same command receipt for a bound Web acknowledgement; never infer one."""
+    return read_manual_creation_receipt_and_fingerprint(
+        db, tenant_id=tenant_id, device_id=device_id, client_ref=client_ref
+    )[0]

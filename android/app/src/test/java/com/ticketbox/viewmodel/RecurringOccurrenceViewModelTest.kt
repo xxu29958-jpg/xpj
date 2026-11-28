@@ -362,7 +362,10 @@ private class OccurrenceChoiceLedger(
 
     override suspend fun exportConfirmedCsv(month: String?, category: String?, tag: String?): Result<CsvExport> =
         error("Unexpected export")
-    override suspend fun createManualExpense(draft: ExpenseDraft): Result<Expense> =
+    override suspend fun createManualExpense(
+        draft: ExpenseDraft,
+        expectedBinding: LogicalSessionBinding?,
+    ): Result<Expense> =
         error("Period payment admits through ExpenseManualCreation")
     override suspend fun applyConfirmedBatch(
         expenses: List<Expense>, category: String?, tags: String?, reason: String,

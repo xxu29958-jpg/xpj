@@ -435,7 +435,12 @@ internal class ExpenseRepositoryCore(
         apiProvider.observeActiveLedgerId()
             .map { it?.takeIf { id -> id.isNotBlank() } ?: LedgerRequestGuard.LEGACY_LEDGER_ID }
             .distinctUntilChanged()
-            .flatMapLatest { id -> expenseDao.observeConfirmed(id).map { rows -> rows.map { it.toDomain() } } }
+            .flatMapLatest { id ->
+                combine(
+                    expenseDao.observeConfirmed(id),
+                    offlineMutations.observeIntentOverlay(),
+                ) { rows, overlay -> rows.map { overlay.decorate(it) } }
+            }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun observeConfirmedStream(): Flow<List<ConfirmedStreamItem>> =
@@ -446,12 +451,13 @@ internal class ExpenseRepositoryCore(
                 combine(
                     expenseDao.observeConfirmed(ledgerId),
                     expenseDao.observeConfirmedStreamOffsets(ledgerId),
-                ) { _, _ ->
+                    offlineMutations.observeIntentOverlay(),
+                ) { _, _, overlay ->
                     // Query flows notify independently, even after one database
                     // transaction. Read the pair together instead of combining
                     // a new refund with the preceding root notification.
                     val snapshot = expenseDao.getConfirmedStreamSnapshot(ledgerId)
-                    confirmedStreamFromCache(snapshot.roots, snapshot.offsets)
+                    confirmedStreamFromCache(snapshot.roots, snapshot.offsets, overlay)
                 }
             }
 
@@ -558,6 +564,7 @@ internal class ExpenseRepositoryCore(
         payloadJson: String? = null,
     ): Expense {
         val entity = draft.toLocalCreateEntity(bound.ledgerId, clientRef)
+        val requestDto = draft.toManualCreateRequest(clientRef = clientRef)
         var rowId = 0L
         offlineMutations.outbox.enqueue(
             boundRequest = bound,
@@ -565,7 +572,7 @@ internal class ExpenseRepositoryCore(
                 type = PendingMutationType.CreateExpense,
                 targetId = expenseLocalTargetId(clientRef),
                 payloadJson = payloadJson
-                    ?: offlineMutations.manualCreateAdapter.toJson(draft.toManualCreateRequest(clientRef = clientRef)),
+                    ?: offlineMutations.manualCreateAdapter.toJson(requestDto),
                 expectedRowVersion = FIRST_WRITE_ROW_VERSION,
             ),
             afterPersisted = {
@@ -580,7 +587,11 @@ internal class ExpenseRepositoryCore(
         } catch (_: Exception) {
             // The Room observation and ordinary sync still expose the saved original.
         }
-        return entity.copy(id = rowId).toDomain()
+        val submission = requestDto.toDomain()
+        return entity.copy(id = rowId).toDomain().copy(
+            originalSubmission = submission,
+            categoryOneOff = submission.categoryChoice == "one_off",
+        )
     }
 
     companion object {

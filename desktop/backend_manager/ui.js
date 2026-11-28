@@ -590,6 +590,21 @@ document.addEventListener("input", (event) => {
   if (normalized !== input.value && /^\d{0,8}$/.test(normalized)) input.value = normalized;
 });
 
+const BUTTON_ID_HANDLERS = Object.freeze({
+  pairAction: pairProduct,
+  switchAction: switchProductLedger,
+  unpairAction: unpairProduct,
+  importExportAction: openImportExport
+});
+
+document.addEventListener("click", (event) => {
+  const button = event.target && event.target.closest ? event.target.closest("button") : null;
+  if (!button || button.disabled) return;
+  const handler = BUTTON_ID_HANDLERS[button.id];
+  if (handler) void handler();
+  else if (button.dataset.action) void act(button.dataset.action, button);
+});
+
 document.addEventListener("keydown", (event) => {
   if (event.target === $("pairingCodeInput") && event.key === "Enter" && !$("pairAction").disabled) {
     event.preventDefault();

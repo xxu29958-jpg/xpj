@@ -13,7 +13,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -22,7 +21,6 @@ import com.ticketbox.R
 import com.ticketbox.domain.model.CurrencyCode
 import com.ticketbox.domain.model.DEFAULT_EXPENSE_CATEGORIES
 import com.ticketbox.domain.model.ExpenseDraft
-import com.ticketbox.domain.model.FinancialAccount
 import com.ticketbox.domain.model.MessageTone
 import com.ticketbox.domain.model.RecentMerchant
 import com.ticketbox.presentation.parseMinorAmount
@@ -49,7 +47,7 @@ data class ManualExpenseSheetState(
 data class ManualExpenseSheetActions(
     val onCreate: (ExpenseDraft) -> Unit,
     val onDismiss: () -> Unit,
-    val onCreateAndContinue: ((ExpenseDraft, String) -> Unit)? = null,
+    val onCreateAndContinue: ((ExpenseDraft) -> Unit)? = null,
     val onDiscard: (() -> Unit)? = null,
 )
 
@@ -83,7 +81,6 @@ internal fun ManualExpenseForm(state: ManualExpenseSheetState, actions: ManualEx
     val form = editor.value
     val time = editor.timeForm()
     var message by rememberSaveable { mutableStateOf<String?>(null) }
-    var accounts by remember { mutableStateOf(emptyList<FinancialAccount>()) }
     val invalidAmount = stringResource(R.string.ledger_manual_amount_invalid)
     val timeError = time.resolve().error?.let { stringResource(it) }
 
@@ -92,7 +89,7 @@ internal fun ManualExpenseForm(state: ManualExpenseSheetState, actions: ManualEx
         val outcome = form.submission(state.ledgerHomeCurrency, time, invalidAmount, timeError)
         message = outcome.exceptionOrNull()?.message
         outcome.onSuccess { draft ->
-            if (continueEntry) actions.onCreateAndContinue?.invoke(draft, form.nextFunding(accounts))
+            if (continueEntry) actions.onCreateAndContinue?.invoke(draft)
             else actions.onCreate(draft)
         }
     }
@@ -116,8 +113,11 @@ internal fun ManualExpenseForm(state: ManualExpenseSheetState, actions: ManualEx
         ) {
             if (state.continued) Text(stringResource(R.string.journey_manual_saved))
             ManualAmountMerchantFields(editor, state, fieldsEnabled)
-            ExpenseFundingFields(form.fundingJson, ExpenseFundingAmount(form.currency, parseMinorAmount(form.amountText, form.currency),
-                onAccounts = { accounts = it }), fieldsEnabled) { editor.edit { copy(fundingJson = it) } }
+            ExpenseFundingFields(
+                form.fundingJson,
+                ExpenseFundingAmount(form.currency, parseMinorAmount(form.amountText, form.currency)),
+                fieldsEnabled,
+            ) { editor.edit { copy(fundingJson = it) } }
             ManualCategoryFields(editor, state.categories, fieldsEnabled)
             ManualNoteAndTime(editor, time, fieldsEnabled)
             if (form.edited && actions.onDiscard != null) {

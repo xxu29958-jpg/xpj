@@ -3,13 +3,33 @@ package com.ticketbox.data.repository
 import com.ticketbox.data.local.PendingMutationStatus
 import com.ticketbox.data.local.PendingMutationType
 import com.ticketbox.data.remote.ApiService
+import com.ticketbox.data.remote.dto.ConfirmedExpenseStreamItemDto
+import com.ticketbox.data.remote.dto.ConfirmedStreamEntryKindDto
 import com.ticketbox.data.remote.dto.ExpenseDto
+import com.ticketbox.data.remote.dto.ExpenseLineageStatusDto
 import com.ticketbox.data.remote.dto.ExpenseManualCreateRequestDto
 import com.ticketbox.data.remote.dto.ExpenseUpdateRequest
+import com.ticketbox.data.remote.dto.PaginatedExpensesDto
+import com.ticketbox.domain.model.CurrencyCode
+import com.ticketbox.domain.model.DEFAULT_EXPENSE_CATEGORIES
 import com.ticketbox.domain.model.ExpenseSourceValues
+import com.ticketbox.domain.model.RecentMerchant
+import com.ticketbox.ui.screens.ManualExpenseSheetInitials
+import com.ticketbox.ui.screens.ManualDraftEditor
+import com.ticketbox.ui.screens.toDraft
+import com.ticketbox.viewmodel.LedgerViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import java.io.IOException
+import java.lang.reflect.Proxy
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -40,6 +60,19 @@ internal class ExpenseManualCreateOfflineTest : ExpensePendingRepositoryOutboxTe
             private set
         var updateExpenseCalls = 0
             private set
+        var fetchedExpense: ExpenseDto? = null
+        var fetchExpenseFailure: Throwable? = null
+        var streamDtos: List<ConfirmedExpenseStreamItemDto>? = null
+
+        override suspend fun confirmedExpenses(query: Map<String, String>): PaginatedExpensesDto {
+            val custom = streamDtos ?: return FakeApiService(mutableListOf(), 0).confirmedExpenses(query)
+            return PaginatedExpensesDto(items = custom, page = 1, pageSize = 200, total = custom.size)
+        }
+
+        override suspend fun expense(id: Long): ExpenseDto {
+            fetchExpenseFailure?.let { throw it }
+            return requireNotNull(fetchedExpense) { "ManualCreateApi.expense($id) not configured" }
+        }
 
         override suspend fun createManualExpense(request: ExpenseManualCreateRequestDto): ExpenseDto {
             lastRequest = request
@@ -118,7 +151,8 @@ internal class ExpenseManualCreateOfflineTest : ExpensePendingRepositoryOutboxTe
     fun repeatedLedgerDraftReadsItsOriginalAdmissionAndNextDraftCreatesAnotherRow() = runTest {
         val pending = FakePendingMutationDao()
         val dao = FakeExpenseDao()
-        val repo = createRepo(ManualCreateApi(), dao, outbox(pending))
+        val api = ManualCreateApi()
+        val repo = createRepo(api, dao, outbox(pending))
         val original = draft.copy(clientRef = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         val first = repo.createManualExpense(original).getOrThrow()
         val retry = repo.createManualExpense(original.copy(merchant = "later edit")).getOrThrow()
@@ -127,6 +161,31 @@ internal class ExpenseManualCreateOfflineTest : ExpensePendingRepositoryOutboxTe
         assertTrue(first.id != next.id)
         assertEquals(setOf(first.clientRef, next.clientRef), dao.getConfirmed(activeLedger).map { it.clientRef }.toSet())
         assertEquals(2, pending.rows.size)
+        val publication = ExpenseReceiptPublication(dao) {}
+        publication.applyServerIdentity(activeLedger, requireNotNull(first.clientRef), confirmedDto(id = 71L, rowVersion = 1L))
+        val firstOutboxId = pending.rows.values.single { it.targetId == "expense:local:${first.clientRef}" }.id
+        pending.markDone(firstOutboxId, "done", "2026-09-16T00:00:00Z", null, expenseAcceptanceReceiptJson(71L))
+        val correctedDto = confirmedDto(id = 71L, rowVersion = 2L).copy(amountCents = 3400L, originalAmountMinor = 3400L)
+        assertTrue(publication.publishSnapshot(activeLedger, correctedDto))
+        assertCorrectedRetryReceipt(repo.createManualExpense(original).getOrThrow(), first.clientRef, pending)
+        dao.applyConfirmedStreamSyncForLedger(
+            activeLedger,
+            listOf(correctedDto.toEntity(activeLedger)),
+            emptyList(),
+            replaceCache = true,
+            pruneScope = com.ticketbox.data.local.ConfirmedStreamPruneScope(null, null),
+        )
+        assertCorrectedRetryReceipt(repo.createManualExpense(original).getOrThrow(), first.clientRef, pending)
+        dao.clearForLedger(activeLedger)
+        api.fetchedExpense = correctedDto
+        assertCorrectedRetryReceipt(repo.createManualExpense(original).getOrThrow(), first.clientRef, pending)
+        dao.clearForLedger(activeLedger)
+        api.fetchExpenseFailure = IOException("offline after cache clear")
+        val offlineRetry = repo.createManualExpense(original)
+        assertTrue(offlineRetry.isFailure)
+        assertTrue(offlineRetry.exceptionOrNull()?.message?.contains("原提交已受理") == true)
+        assertEquals(2, pending.rows.size)
+        assertUnacceptedClearedCacheRetries(repo, original, pending)
     }
 
     @Test
@@ -553,4 +612,133 @@ internal class ExpenseManualCreateOfflineTest : ExpensePendingRepositoryOutboxTe
         val retired = repo.manualCreation.observeOrigin(binding, firstGeneration).first()
         assertTrue(retired is RecurringPaymentOriginLookup.Absent)
     }
+
+    @Test
+    fun manualCreateRejectsReboundLedgerBeforeEnqueuing() = runTest {
+        val dao = FakeExpenseDao()
+        val pendingDao = FakePendingMutationDao()
+        val outbox = outbox(pendingDao)
+        val repo = createRepo(ManualCreateApi(failure = IOException("offline")), dao, outbox)
+        val activeBinding = requireNotNull(repo.captureDeferredLedgerBinding())
+        val staleClickedBinding = activeBinding.copy(ledgerId = "switched-away-ledger")
+        val outcome = repo.createManualExpense(draft.copy(clientRef = "cross-ledger-ref"), staleClickedBinding)
+        assertTrue(outcome.isFailure)
+        assertTrue(pendingDao.rows.isEmpty())
+        assertTrue(dao.getConfirmed(activeLedger).isEmpty())
+        verifySyncedStreamOneOffExcludedInLedgerViewModel(this)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun verifySyncedStreamOneOffExcludedInLedgerViewModel(scope: TestScope) {
+        val dao = FakeExpenseDao()
+        val pendingDao = FakePendingMutationDao()
+        val outbox = outbox(pendingDao)
+        val api = ManualCreateApi(failure = IOException("offline"))
+        val repo = createRepo(api, dao, outbox)
+        val binding = requireNotNull(repo.captureDeferredLedgerBinding())
+        repo.manualCreation.create(
+            draft.copy(merchant = "老茶社", category = "餐饮", categoryChoice = "manual", expenseTime = "2026-09-06T08:00:00Z"),
+            binding, "reusable-older-ref",
+        ).getOrThrow()
+        repo.manualCreation.create(
+            draft.copy(merchant = "独次会所", category = "商务招待", categoryChoice = "one_off", expenseTime = "2026-09-06T09:00:00Z"),
+            binding, "one-off-only-ref",
+        ).getOrThrow()
+        repo.manualCreation.create(
+            draft.copy(merchant = "老茶社", category = "商务招待", categoryChoice = "one_off", expenseTime = "2026-09-06T10:00:00Z"),
+            binding, "one-off-newer-ref",
+        ).getOrThrow()
+        val dtoOlder = confirmedDto(201L).copy(merchant = "老茶社", category = "餐饮", expenseTime = "2026-09-06T08:00:00Z", createdAt = "2026-09-06T08:00:00Z", confirmedAt = "2026-09-06T08:00:00Z")
+        val dtoOnlyOneOff = confirmedDto(202L).copy(merchant = "独次会所", category = "商务招待", expenseTime = "2026-09-06T09:00:00Z", createdAt = "2026-09-06T09:00:00Z", confirmedAt = "2026-09-06T09:00:00Z")
+        val dtoNewerOneOff = confirmedDto(203L).copy(merchant = "老茶社", category = "商务招待", expenseTime = "2026-09-06T10:00:00Z", createdAt = "2026-09-06T10:00:00Z", confirmedAt = "2026-09-06T10:00:00Z")
+        for ((ref, dto) in listOf("reusable-older-ref" to dtoOlder, "one-off-only-ref" to dtoOnlyOneOff, "one-off-newer-ref" to dtoNewerOneOff)) {
+            val rowId = pendingDao.rows.values.single { it.targetId == "expense:local:$ref" }.id
+            outbox.markDone(rowId, receiptJson = expenseAcceptanceReceiptJson(dto))
+        }
+        api.streamDtos = listOf(dtoNewerOneOff, dtoOnlyOneOff, dtoOlder).map { root ->
+            ConfirmedExpenseStreamItemDto(
+                entryKind = ConfirmedStreamEntryKindDto.Expense, streamDate = "2026-09-06",
+                streamSortTime = root.createdAt, streamSortId = root.id, streamAmountCents = root.amountCents ?: 0L,
+                root = root, lineageStatus = ExpenseLineageStatusDto.Confirmed, lineageHomeNetCents = root.amountCents ?: 0L,
+            )
+        }
+        dao.clearForLedger(activeLedger)
+        repo.syncConfirmed().getOrThrow()
+        Dispatchers.setMain(StandardTestDispatcher(scope.testScheduler))
+        try {
+            val vm = LedgerViewModel(repo, stubRecentMerchantDebtActions())
+            scope.advanceUntilIdle()
+            val chips = vm.uiState.value.recentMerchants
+            assertEquals(listOf(RecentMerchant("老茶社", "餐饮"), RecentMerchant("独次会所", "")), chips)
+            val editor = ManualDraftEditor(ManualExpenseSheetInitials().toDraft(CurrencyCode.CNY))
+            editor.pickRecent(chips.first { it.merchant == "独次会所" })
+            assertEquals(listOf("独次会所", DEFAULT_EXPENSE_CATEGORIES.first(), null),
+                listOf(editor.value.merchant, editor.value.category, editor.value.categoryChoice))
+            editor.pickRecent(chips.first { it.merchant == "老茶社" })
+            assertEquals(listOf("老茶社", "餐饮", null),
+                listOf(editor.value.merchant, editor.value.category, editor.value.categoryChoice))
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+}
+
+private fun assertCorrectedRetryReceipt(
+    receipt: com.ticketbox.domain.model.Expense,
+    expectedRef: String?,
+    pending: FakePendingMutationDao,
+) {
+    assertEquals(71L, receipt.id)
+    assertEquals(3400L, receipt.originalAmountMinor)
+    assertEquals("123.45", receipt.originalSubmission?.originalAmount)
+    assertEquals(expectedRef, receipt.clientRef)
+    assertFalse(receipt.pendingSync)
+    assertEquals(2, pending.rows.size)
+}
+
+private suspend fun assertUnacceptedClearedCacheRetries(
+    repo: ExpenseRepository,
+    original: com.ticketbox.domain.model.ExpenseDraft,
+    pending: FakePendingMutationDao,
+) {
+    val unacceptedRef = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    val secondOutboxId = pending.rows.values.single { it.targetId == "expense:local:$unacceptedRef" }.id
+    val unacceptedPending = repo.createManualExpense(original.copy(clientRef = unacceptedRef))
+    assertTrue(unacceptedPending.isFailure)
+    assertTrue(unacceptedPending.exceptionOrNull()?.message?.contains("已入队待发送") == true)
+    assertEquals(secondOutboxId, pending.rows.values.single { it.targetId == "expense:local:$unacceptedRef" }.id)
+    assertEquals(2, pending.rows.size)
+    pending.markFailed(secondOutboxId, "failed", "net")
+    val unacceptedFailed = repo.createManualExpense(original.copy(clientRef = unacceptedRef))
+    assertTrue(unacceptedFailed.isFailure)
+    assertTrue(unacceptedFailed.exceptionOrNull()?.message?.contains("待同步队列重试") == true)
+    assertEquals(secondOutboxId, pending.rows.values.single { it.targetId == "expense:local:$unacceptedRef" }.id)
+    assertEquals(2, pending.rows.size)
+    pending.markConflict(secondOutboxId, "conflict", "occ")
+    val unacceptedConflict = repo.createManualExpense(original.copy(clientRef = unacceptedRef))
+    assertTrue(unacceptedConflict.isFailure)
+    assertTrue(unacceptedConflict.exceptionOrNull()?.message?.contains("待同步冲突中处理") == true)
+    assertEquals(secondOutboxId, pending.rows.values.single { it.targetId == "expense:local:$unacceptedRef" }.id)
+    assertEquals(2, pending.rows.size)
+}
+
+internal fun stubRecentMerchantDebtActions(): DebtActions = object : DebtActions by (Proxy.newProxyInstance(
+    DebtActions::class.java.classLoader,
+    arrayOf(DebtActions::class.java),
+) { _, method, _ ->
+    when (method.name) {
+        "toString" -> "StubRecentMerchantDebtActions"
+        "observeReadAccessDenials" -> emptyFlow<SnapshotAccessDenial>()
+        "observeResourceDenials" -> emptyFlow<DebtReadResourceDenial>()
+        else -> throw UnsupportedOperationException(method.name)
+    }
+} as DebtActions) {
+    override fun canModifyLedger(): Boolean = true
+
+    override suspend fun listDebts(
+        lens: com.ticketbox.domain.model.DebtListLens,
+        expectedBinding: LogicalSessionBinding?,
+    ): Result<ReadSnapshot<DebtListPage>> = Result.success(
+        ReadSnapshot(DebtListPage(debts = emptyList(), ledgerHomeCurrencyCode = "CNY"), "2026-09-06T00:00:00Z", false),
+    )
 }

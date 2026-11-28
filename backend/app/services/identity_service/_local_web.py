@@ -52,6 +52,7 @@ class LocalWebIdentityPreview:
     account_name: str
     ledgers: tuple[LocalWebLedger, ...]
     selected_ledger_id: str
+    claim_generation: int = 1
 
 
 def installation_web_identity_present(db: Session) -> bool:
@@ -158,6 +159,7 @@ def preview_installation_web_identity(
         account_name=account.display_name,
         ledgers=ledgers,
         selected_ledger_id=selected,
+        claim_generation=claim.generation,
     )
 
 
@@ -255,11 +257,18 @@ def connect_installation_web_identity(
     ledger_id: str,
     pairing_attempt_id: str,
     pairing_attempt_secret: str,
+    expected_claim_generation: int | None = None,
 ) -> PairingResult:
     """Create or recover one local browser Device/session in one transaction."""
 
     lock_bootstrap_owner_transaction(db)
     claim = _unique_installation_claim(db, for_update=True)
+    if expected_claim_generation is not None and claim.generation != expected_claim_generation:
+        raise AppError(
+            "local_identity_target_changed",
+            "本机身份已更新，请刷新后重新核对。",
+            status_code=409,
+        )
     account, ledger, _ = _lock_installation_target(
         db,
         claim=claim,

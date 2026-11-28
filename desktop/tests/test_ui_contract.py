@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 
@@ -14,3 +15,8 @@ def test_manager_package_ships_only_ui_html_without_product_assets() -> None:
     assert "product.html" not in spec
     assert "product.css" not in spec
     assert "product.js" not in spec
+
+
+def test_manager_ui_html_contains_zero_inline_event_handlers() -> None:
+    ui_html = (Path(__file__).parents[1] / "backend_manager" / "ui.html").read_text(encoding="utf-8")
+    assert re.search(r"\bon[a-z]+\s*=", ui_html, re.IGNORECASE) is None

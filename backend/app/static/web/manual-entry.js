@@ -18,10 +18,16 @@
   const controls = drafts.fields.map(name => form.elements.namedItem(name)).filter(Boolean);
   const omitted = new Set();
   const categoryIntent = form.elements.namedItem("category_choice");
-  const categoryOneOff = form.querySelector("[data-category-one-off]");
+  const categoryManual = form.elements.namedItem("category_manual");
+  const categoryOneOff = form.elements.namedItem("category_one_off");
+  function initialManualCategory() {
+    return categoryManual?.value === "1" || categoryIntent?.value === "manual";
+  }
+  let manualCategorySelected = initialManualCategory();
   const refInput = form.elements.namedItem("client_ref");
   const nativeRef = refInput.value;
   let nativeResult = form.dataset.manualDraftResult;
+  let nativeErrorCode = form.dataset.manualDraftErrorCode || "";
   let scope;
   let currentRef = nativeRef;
   let phase = "editing";
@@ -37,6 +43,7 @@
   const removeFile = form.querySelector("[data-manual-original-remove]");
   let selecting = false;
   let selectionFailed = false;
+  const MAX_VERIFY_GET_URL_LENGTH = 4096;
 
   function notice(message, state) {
     status.textContent = message;
@@ -48,6 +55,10 @@
     if (!errorBox) return;
     errorBox.textContent = message || "";
     errorBox.hidden = !message;
+  }
+
+  function hideSavedBanner() {
+    if (savedBanner) savedBanner.hidden = true;
   }
 
   function showSavedBanner(summaryText, detailHref) {
@@ -62,9 +73,13 @@
     savedBanner.hidden = false;
   }
 
+  function isEphemeralCategoryField(name) {
+    return name === "category_choice" || name === "category_manual";
+  }
+
   function values() {
     return Object.fromEntries(controls.filter(control => !omitted.has(control.name) &&
-      (control.name !== "category_choice" || control.value))
+      (!isEphemeralCategoryField(control.name) || control.value))
       .map(control => [control.name, control.value]));
   }
 
@@ -98,6 +113,7 @@
       control.disabled = absent;
     });
     if (saved.note) options.open = true;
+    manualCategorySelected = saved.category_manual === "1" || saved.category_choice === "manual";
     if (categoryOneOff) categoryOneOff.checked = saved.category_choice === "one_off";
     syncCategoryButtons(saved.category || "");
     showSummaries();
@@ -127,7 +143,9 @@
   }
 
   function blocked(message) {
+    hideSavedBanner();
     phase = "blocked";
+    form.dataset.manualDraftPhase = phase;
     fields.disabled = false;
     readOnly(true);
     submit.disabled = true;
@@ -136,25 +154,37 @@
     notice(message, "blocked");
   }
 
-  function resultLookupHref(record) {
+  function stripOptionalReturnParams(urlObj) {
+    for (const key of [...urlObj.searchParams.keys()]) {
+      if (key.startsWith("return_")) urlObj.searchParams.delete(key);
+    }
+  }
+
+  function resultLookupHref(record, includeValues = false) {
     const href = new URL(draftHref(record), window.location.href);
     window.history.replaceState(null, "", href);
     href.pathname += "/result";
     href.hash = "";
     href.searchParams.set("client_ref", record.clientRef);
     href.searchParams.set("draft_scope", JSON.stringify(record.scope));
-    return href.href;
+    if (href.href.length > MAX_VERIFY_GET_URL_LENGTH) stripOptionalReturnParams(href);
+    if (!includeValues) return href.href;
+    const withValues = new URL(href.href);
+    withValues.searchParams.set("draft_values", JSON.stringify(record.values));
+    return withValues.href.length <= MAX_VERIFY_GET_URL_LENGTH ? withValues.href : href.href;
   }
 
   function showPhase(record) {
     const restored = !!record;
+    form.dataset.manualDraftPhase = phase;
     form.dataset.manualDraftRestored = String(restored);
     result.hidden = !restored;
-    if (record) result.href = resultLookupHref(record);
+    if (record) result.href = resultLookupHref(record, true);
     const heading = document.querySelector("[data-manual-heading]");
     if (heading) heading.textContent = restored ? "上次的记录还在" : "记一笔";
     fields.disabled = false;
     readOnly(phase !== "editing");
+    form.dispatchEvent(new CustomEvent("ticketbox:funding-state"));
     submit.disabled = phase === "blocked" || selecting || selectionFailed;
     submit.textContent = phase === "submitted" ? "继续原提交" : "记下这笔支出";
     syncContinueAvailability();
@@ -162,9 +192,44 @@
     if (phase === "submitted") {
       notice("还未确认保存结果。可以先查看结果；继续提交仍是原来这一笔。", "submitted");
     } else if (phase === "blocked") {
-      notice("这份草稿暂不能提交，输入仍在。请先核对流水与当前账号、账本。", "blocked");
+      notice(record?.serverResult === "conflict"
+        ? "这份草稿的提交编号已被另一笔记录使用，原输入仍在。请先核对流水，或另记一笔。"
+        : "这份草稿暂不能提交，输入仍在。请先核对流水与当前账号、账本。", "blocked");
     } else {
       notice(restored ? "草稿已恢复，继续这一笔。" : "填写后自动保留在此浏览器。", "editing");
+    }
+  }
+
+  function isValidRecurringOrigin(saved) {
+    const series = saved.return_recurring_public_id || "";
+    const month = saved.return_month || "";
+    return saved.return_to === "recurring_occurrence" &&
+      /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(series) &&
+      /^\d{4}-(0[1-9]|1[0-2])$/.test(month);
+  }
+
+  const ORIGIN_FIELD_LIMITS = {
+    return_month: 10,
+    return_payment_month: 10,
+    return_filter: 32,
+    return_page: 10,
+    return_tag: 64,
+    return_category: 64,
+    return_home_currency_code: 8,
+  };
+
+  function originFieldMaxLength(name, returnTo) {
+    if (name === "return_query") return returnTo === "recurring_occurrence" ? 150 : 80;
+    return ORIGIN_FIELD_LIMITS[name] || 0;
+  }
+
+  function appendBoundedOriginFields(saved, originFields, parts) {
+    for (const name of originFields) {
+      const value = String(saved[name] || "").trim();
+      const maxLen = originFieldMaxLength(name, saved.return_to);
+      if (!value || !maxLen || Array.from(value).length > maxLen) continue;
+      const encoded = encodeURIComponent(name) + "=" + encodeURIComponent(saved[name]);
+      if (parts.join("&").length + encoded.length <= 3200) parts.push(encoded);
     }
   }
 
@@ -176,16 +241,11 @@
     }
     const ledger = form.elements.namedItem("ledger_id");
     if (ledger && ledger.value) add("ledger_id", ledger.value);
-    const series = saved.return_recurring_public_id || "";
-    const month = saved.return_month || "";
-    const recurring = saved.return_to === "recurring_occurrence" &&
-      /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(series) &&
-      /^\d{4}-(0[1-9]|1[0-2])$/.test(month);
     const originFields = [];
-    if (recurring) {
+    if (isValidRecurringOrigin(saved)) {
       add("return_to", "recurring_occurrence");
-      add("return_recurring_public_id", series);
-      add("return_month", month);
+      add("return_recurring_public_id", saved.return_recurring_public_id);
+      add("return_month", saved.return_month);
       originFields.push("return_payment_month", "return_query");
       const payment = saved.return_payment_expense_id || "";
       if (/^[1-9]\d{0,9}$/.test(payment) && Number(payment) <= 2147483647) {
@@ -196,9 +256,7 @@
       add("return_to", saved.return_to);
       originFields.push("return_month", "return_filter", "return_page", "return_tag", "return_query", "return_category", "return_home_currency_code");
     }
-    for (const name of originFields) {
-      if (saved[name]) add(name, saved[name]);
-    }
+    appendBoundedOriginFields(saved, originFields, parts);
     return "/web/expenses/new" + (parts.length ? "?" + parts.join("&") : "") + "#manual-" + record.clientRef;
   }
 
@@ -263,6 +321,34 @@
     return ack;
   }
 
+  function readReceiptCheckStatus(doc, expectedSerialized) {
+    const checkNode = doc.querySelector("[data-manual-receipt-check]");
+    if (!checkNode) return "unproven";
+    const check = JSON.parse(checkNode.getAttribute("data-manual-receipt-check") || "null");
+    if (!check || typeof check.status !== "string" || check.checkedValues !== expectedSerialized) {
+      return "unproven";
+    }
+    return check.status === "matched" || check.status === "conflict" ? check.status : "unproven";
+  }
+
+  function isLiveSnapshotUnchanged(ref, expectedSerialized) {
+    const live = drafts.read(ref);
+    if (!live || !drafts.matches(live.scope, scope)) return false;
+    return JSON.stringify(live.values) === expectedSerialized;
+  }
+
+  function extractReconciledBannerMeta(doc, fallbackAmount) {
+    const detailHref = doc.querySelector("a.product-entry[href*='/web/expenses/'], .inbox-state-row[href*='/web/expenses/']")?.getAttribute("href") || "";
+    const amountLabel = doc.querySelector(".money-value")?.textContent.trim() || fallbackAmount;
+    return {detailHref, amountLabel};
+  }
+
+  function canReconcileDraftRecord(record) {
+    if (typeof window.fetch !== "function" || !record || record.values.original_file) return false;
+    if (isConflictRecord(record)) return false;
+    return record.phase === "submitted" || record.phase === "blocked";
+  }
+
   function resetToNextDraft(nextValues, nextRef) {
     showValues(nextValues);
     retained = false;
@@ -272,22 +358,70 @@
     activate(nextRef || freshClientRef(), false);
   }
 
-  async function reconcileSubmittedDraft(record, turn) {
-    if (typeof window.fetch !== "function" || !record || record.phase !== "submitted" || record.values.original_file) return;
-    try {
-      const response = await window.fetch(resultLookupHref(record), {credentials: "same-origin", headers: {Accept: "text/html"}});
-      if (!response.ok || turn !== epoch) return;
-      const doc = new window.DOMParser().parseFromString(await response.text(), "text/html");
-      const ack = extractMatchingAck(doc, record.clientRef);
-      if (!ack || !drafts.acknowledge(ack)) return;
-      const detailNode = doc.querySelector(".inbox-state-row[href*='/web/expenses/']");
-      const detailHref = detailNode ? (detailNode.getAttribute("href") || "") : "";
-      const moneyNode = doc.querySelector(".money-value");
-      const amountLabel = (moneyNode && moneyNode.textContent.trim()) || record.values.amount_major;
+  function applyReconciledReceipt(doc, record, ack, serializedValues) {
+    if (!isLiveSnapshotUnchanged(record.clientRef, serializedValues)) return;
+    const checkStatus = readReceiptCheckStatus(doc, serializedValues);
+    if (checkStatus === "conflict") {
+      drafts.save(scope, record.clientRef, "blocked", record.values, "conflict");
       renderShelf();
-      showSavedBanner("已自动找回上一笔保存结果 · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "), detailHref);
-      resetToNextDraft({...nativeValues, amount_major: "", note: "", original_file: ""}, null);
+      blocked("这份草稿的提交编号已被另一笔记录使用，原输入仍保留。请先核对流水，或另记一笔。");
+      return;
+    }
+    if (checkStatus !== "matched" || !drafts.acknowledge(ack)) return;
+    const {detailHref, amountLabel} = extractReconciledBannerMeta(doc, record.values.amount_major);
+    renderShelf();
+    showSavedBanner("已自动找回上一笔保存结果 · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "), detailHref);
+    resetToNextDraft({...nativeValues, amount_major: "", note: "", original_file: "", category_choice: "", category_manual: ""}, null);
+  }
+
+  function readVerifyCsrfToken() {
+    const meta = document.querySelector ? document.querySelector('meta[name="csrf-token"]') : null;
+    const fromMeta = meta && typeof meta.getAttribute === "function" ? meta.getAttribute("content") : "";
+    if (fromMeta) return fromMeta;
+    return form.elements.namedItem("csrf_token")?.value || "";
+  }
+
+  function encodeVerifyFormBody(record, serializedValues) {
+    const pairs = [
+      ["client_ref", record.clientRef],
+      ["draft_scope", JSON.stringify(record.scope)],
+      ["draft_values", serializedValues],
+    ];
+    const csrf = readVerifyCsrfToken();
+    if (csrf) pairs.push(["csrf_token", csrf]);
+    return pairs.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
+  }
+
+  function requestReconcileHtml(record, serializedValues) {
+    const inlineHref = resultLookupHref(record, true);
+    if (inlineHref.includes("draft_values=")) {
+      return window.fetch(inlineHref, {credentials: "same-origin", headers: {Accept: "text/html"}});
+    }
+    const postUrl = new URL(inlineHref);
+    postUrl.searchParams.delete("client_ref");
+    postUrl.searchParams.delete("draft_scope");
+    return window.fetch(postUrl.href, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {Accept: "text/html", "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
+      body: encodeVerifyFormBody(record, serializedValues),
+    });
+  }
+
+  async function reconcileSubmittedDraft(record, turn) {
+    if (!canReconcileDraftRecord(record)) return;
+    form.dataset.manualReconciling = "1";
+    try {
+      const serializedValues = JSON.stringify(record.values);
+      const response = await requestReconcileHtml(record, serializedValues);
+      if (!response.ok || turn !== epoch) return;
+      const htmlText = await response.text();
+      if (turn !== epoch || currentRef !== record.clientRef || phase !== "submitted") return;
+      const doc = new window.DOMParser().parseFromString(htmlText, "text/html");
+      const ack = extractMatchingAck(doc, record.clientRef);
+      if (ack) applyReconciledReceipt(doc, record, ack, serializedValues);
     } catch (_) { /* Read-only reconciliation is opportunistic; keep immutable submitted state on failure. */ }
+    finally { delete form.dataset.manualReconciling; }
   }
 
   function waitForLockRelease(ref, mustExist, turn) {
@@ -354,25 +488,52 @@
     }
   }
 
-  function restoreCompatibleDraft(ref, record, turn) {
-    phase = record ? record.phase : "editing";
-    if (phase === "blocked" && !nativeResult) phase = "submitted";
+  function restoreNativeRejectedDraft(ref, record) {
+    phase = "editing";
+    form.dataset.manualDraftPhase = phase;
+    const rejectedValues = {...nativeValues, original_file: record ? record.values.original_file : ""};
+    showValues(rejectedValues);
+    drafts.save(scope, ref, "editing", rejectedValues, "rejected");
+    retained = true;
+  }
+
+  function syncNativeBlockedDraft(ref, record) {
+    if (ref !== nativeRef || nativeResult !== "blocked") return;
+    phase = "blocked";
+    if (!record) return;
+    drafts.save(scope, ref, phase, record.values, nativeErrorCode === "idempotency_key_reused" ? "conflict" : "");
+  }
+
+  function isConflictRecord(record) {
+    if (!record) return false;
+    return record.serverResult === "conflict";
+  }
+
+  function initialRestoredPhase(record, isStoredConflict) {
+    const base = record ? record.phase : "editing";
+    if (base !== "blocked") return base;
+    return nativeResult || isStoredConflict ? "blocked" : "submitted";
+  }
+
+  function restoreStoredDraftValues(ref, record, isStoredConflict) {
     if (ref === nativeRef && nativeResult === "rejected") {
-      const rejectedValues = {...nativeValues, original_file: record ? record.values.original_file : ""};
-      showValues(rejectedValues);
-      drafts.save(scope, ref, "editing", rejectedValues, "rejected");
-      retained = true;
-      phase = "editing";
-    } else if (record) {
-      showValues(record.values);
+      restoreNativeRejectedDraft(ref, record);
+      return;
     }
-    if (ref === nativeRef && nativeResult === "blocked") {
-      phase = "blocked";
-      if (record) drafts.save(scope, ref, phase, record.values);
-    }
-    showPhase(record);
+    if (!record) return;
+    const isNativeBlocked = ref === nativeRef && nativeResult === "blocked";
+    form.dataset.manualDraftPhase = isStoredConflict || isNativeBlocked ? "blocked" : phase;
+    showValues(record.values);
+  }
+
+  function restoreCompatibleDraft(ref, record, turn) {
+    const isStoredConflict = isConflictRecord(record);
+    phase = initialRestoredPhase(record, isStoredConflict);
+    restoreStoredDraftValues(ref, record, isStoredConflict);
+    syncNativeBlockedDraft(ref, record);
+    showPhase(drafts.read(ref) || record);
     showOriginal();
-    if (phase === "submitted" && record) void reconcileSubmittedDraft(record, turn);
+    if (phase === "submitted" && record && !isStoredConflict) void reconcileSubmittedDraft(record, turn);
   }
 
   function applyAcquiredDraft(ref, mustExist, turn) {
@@ -385,6 +546,7 @@
       blocked("这份草稿已收起或已被移除。请先核对流水；需要时另记一笔。");
     } else if (record && !drafts.matches(record.scope, scope)) {
       if (drafts.matches(record.scope, scope, false)) {
+        form.dataset.manualDraftPhase = "blocked";
         showValues(record.values);
         blocked("浏览器身份已更新。这是旧身份的草稿，仅供核对，不会换成新身份重提。");
       } else {
@@ -394,11 +556,13 @@
       restoreCompatibleDraft(ref, record, turn);
     }
     nativeResult = "";
+    nativeErrorCode = "";
     return new Promise(resolve => { release = resolve; });
   }
 
   function activate(ref, mustExist) {
     const turn = ++epoch;
+    if (mustExist) hideSavedBanner();
     if (lockWaiter) { lockWaiter.abort(); lockWaiter = null; }
     if (release) release();
     held = false;
@@ -467,7 +631,14 @@
     container.hidden = recentItems.length === 0;
   }
 
+  function isIdempotencyConflictPayload(payload) {
+    const code = String(payload.error_code || "");
+    const msg = String(payload.error || "");
+    return code === "idempotency_key_reused" || msg === "idempotency_key_reused" || msg.includes("幂等键已被另一请求使用");
+  }
+
   function handleContinueErrorResponse(payload, submittedSnapshot) {
+    hideSavedBanner();
     posting = false;
     if (payload.draft_result === "rejected") {
       drafts.save(scope, currentRef, "editing", submittedSnapshot, "rejected");
@@ -477,8 +648,66 @@
       showInlineError(payload.error || "请检查输入后重试。");
       return;
     }
-    showInlineError(payload.error || "");
-    blocked(payload.error || "这份草稿暂不能提交，输入仍在。");
+    if (drafts.read(currentRef)) {
+      drafts.save(scope, currentRef, "blocked", submittedSnapshot, isIdempotencyConflictPayload(payload) ? "conflict" : "");
+      renderShelf();
+    }
+    const errMsg = payload.message || payload.error || "";
+    showInlineError(errMsg);
+    blocked(errMsg || "这份草稿暂不能提交，输入仍在。");
+  }
+
+  function formatUtcOffsetLabel(seconds, isOriginal) {
+    const sign = seconds >= 0 ? "+" : "−";
+    const abs = Math.abs(seconds);
+    const hh = String(Math.floor(abs / 3600)).padStart(2, "0");
+    const mm = String(Math.floor((abs % 3600) / 60)).padStart(2, "0");
+    return "UTC " + sign + hh + ":" + mm + (isOriginal ? "（原选择）" : "");
+  }
+
+  function rebuildOffsetSelect(offsetSelect, tf) {
+    const opts = Array.isArray(tf.offset_options) ? tf.offset_options : [];
+    const cur = String(tf.source_utc_offset_seconds || "");
+    offsetSelect.replaceChildren();
+    const emptyOpt = document.createElement("option");
+    emptyOpt.value = "";
+    emptyOpt.textContent = "按时区确定；重复时刻先提示";
+    offsetSelect.appendChild(emptyOpt);
+    if (cur && !opts.map(String).includes(cur)) {
+      const origOpt = document.createElement("option");
+      origOpt.value = cur;
+      origOpt.textContent = formatUtcOffsetLabel(Number(cur), true);
+      offsetSelect.appendChild(origOpt);
+    }
+    opts.forEach(sec => {
+      const opt = document.createElement("option");
+      opt.value = String(sec);
+      opt.textContent = formatUtcOffsetLabel(Number(sec), false);
+      offsetSelect.appendChild(opt);
+    });
+  }
+
+  function syncTimeFormControls(tf) {
+    if (!tf) return;
+    const wallInput = form.elements.namedItem("spent_at");
+    if (wallInput && tf.wall_input_type) wallInput.type = tf.wall_input_type;
+    const offsetSelect = form.elements.namedItem("source_utc_offset_seconds");
+    if (offsetSelect && offsetSelect.tagName === "SELECT") rebuildOffsetSelect(offsetSelect, tf);
+    const zoneSummary = form.querySelector("[data-manual-time] .product-disclosure > summary");
+    if (zoneSummary) zoneSummary.textContent = "发生地区与账务归属" + (tf.source_timezone ? " · " + tf.source_timezone : "");
+  }
+
+  function applyFreshTimeFields(nextValues, payload) {
+    const tf = payload.time_form;
+    if (tf) {
+      nextValues.spent_at = tf.wall_time || nextValues.spent_at;
+      ["time_precision", "calendar_revision", "user_local_date", "source_timezone", "source_utc_offset_seconds", "accounting_date"]
+        .forEach(key => { if (form.elements.namedItem(key) && tf[key] !== undefined) nextValues[key] = String(tf[key]); });
+      return;
+    }
+    if (payload.spent_at) nextValues.spent_at = payload.spent_at;
+    if (nextValues.user_local_date !== undefined && payload.user_local_date) nextValues.user_local_date = payload.user_local_date;
+    if (nextValues.accounting_date !== undefined) nextValues.accounting_date = "";
   }
 
   function buildContinuedDraftValues(submittedSnapshot, payload) {
@@ -489,23 +718,27 @@
       note: "",
       original_file: "",
       category: oneOff ? "其他" : (submittedSnapshot.category || "其他"),
-      category_choice: oneOff ? "" : (submittedSnapshot.category_choice || ""),
-      spent_at: payload.spent_at || submittedSnapshot.spent_at,
+      category_choice: "",
+      category_manual: "",
       funding_json: carriedFundingJson(submittedSnapshot.funding_json, payload.funding_accounts, submittedSnapshot.currency_code),
     };
-    if (nextValues.user_local_date !== undefined && payload.user_local_date) nextValues.user_local_date = payload.user_local_date;
-    if (nextValues.accounting_date !== undefined) nextValues.accounting_date = "";
+    applyFreshTimeFields(nextValues, payload);
     return nextValues;
   }
 
   function applyContinueSuccess(payload, submittedSnapshot) {
+    if (!drafts.acknowledge(payload.ack)) {
+      posting = false;
+      showPhase(drafts.read(currentRef));
+      return;
+    }
     const fundingEditor = form.querySelector("[data-funding-editor]");
     if (fundingEditor && Array.isArray(payload.funding_accounts)) {
       fundingEditor.dataset.accounts = JSON.stringify(payload.funding_accounts);
       form.dispatchEvent(new CustomEvent("ticketbox:funding-accounts-updated"));
     }
+    syncTimeFormControls(payload.time_form);
     updateRecentMerchantChips(payload.recent_merchants);
-    drafts.acknowledge(payload.ack);
     renderShelf();
     showSavedBanner("已记下 " + payload.saved_summary + "，继续记下一笔", payload.detail_href);
     resetToNextDraft(buildContinuedDraftValues(submittedSnapshot, payload), payload.next_client_ref);
@@ -515,16 +748,31 @@
     }, 0);
   }
 
+  function persistSubmittedBeforePost() {
+    try {
+      persist("submitted");
+      return true;
+    } catch (_) {
+      posting = false;
+      readOnly(false);
+      submit.disabled = selectionFailed;
+      syncContinueAvailability();
+      notice("草稿尚未保留，这次没有发送。请保留此页，检查浏览器存储后再试。", "storage-error");
+      return false;
+    }
+  }
+
   async function submitAndContinue() {
     const turn = epoch;
     const submittedSnapshot = values();
-    persist("submitted");
+    if (!persistSubmittedBeforePost()) return;
     phase = "submitted";
     posting = true;
     showInlineError("");
     readOnly(true);
     controls.forEach(control => { if (control.tagName === "SELECT") control.disabled = omitted.has(control.name); });
     const body = new window.FormData(form);
+    readOnly(true);
     body.set("after_save", "continue");
     submit.disabled = true;
     notice("正在保存这笔支出…", "submitting");
@@ -557,6 +805,40 @@
   });
   showSummaries();
 
+  function syncManualCategoryFlag() {
+    if (!categoryManual) return;
+    categoryManual.value = manualCategorySelected ? "1" : "";
+    categoryManual.disabled = false;
+    omitted.delete("category_manual");
+  }
+
+  function updateCategoryChoice(manualPicked) {
+    if (manualPicked !== null) manualCategorySelected = manualPicked;
+    syncManualCategoryFlag();
+    if (!categoryIntent) return;
+    categoryIntent.value = categoryOneOff?.checked ? "one_off" : (manualCategorySelected ? "manual" : "");
+    categoryIntent.disabled = false;
+    omitted.delete("category_choice");
+  }
+
+  function handleCategoryInput(event) {
+    if ((!event.isTrusted && !event.ticketboxUserPick) || phase !== "editing") return;
+    if (event.target.name === "category") updateCategoryChoice(true);
+    else if (event.target === categoryOneOff) updateCategoryChoice(null);
+  }
+
+  form.addEventListener("input", function (event) {
+    handleCategoryInput(event);
+    showSummaries();
+    if (!held || phase !== "editing" || selecting || selectionFailed) return;
+    try {
+      persist("editing");
+      notice("草稿已保留在此浏览器，尚未提交。", "editing");
+    } catch (_) {
+      notice("最新输入未能保留。请勿关闭此页；浏览器存储恢复后可继续提交。", "storage-error");
+    }
+  });
+
   try {
     scope = JSON.parse(form.dataset.manualDraftScope);
     renderShelf();
@@ -570,43 +852,45 @@
     return;
   }
 
+  function activateInteractiveEnhancements() {
+    for (const name of ["category_one_off_present", "category_initial"]) {
+      const marker = form.elements.namedItem(name);
+      if (marker) marker.disabled = true;
+    }
+    const recentContainer = form.querySelector("[data-recent-merchants]");
+    if (recentContainer && recentContainer.childElementCount > 0) recentContainer.hidden = false;
+  }
+
+  function applyRecentMerchantChip(chip) {
+    const merchantInput = form.elements.namedItem("merchant");
+    const categoryInput = form.elements.namedItem("category");
+    if (!merchantInput || merchantInput.readOnly) return false;
+    merchantInput.value = chip.dataset.recentMerchant || "";
+    if (categoryInput && !categoryInput.readOnly) {
+      const pairedCategory = chip.dataset.recentCategory || "";
+      if (pairedCategory) {
+        categoryInput.value = pairedCategory;
+        syncCategoryButtons(pairedCategory);
+        updateCategoryChoice(false);
+      } else if (!manualCategorySelected) {
+        categoryInput.value = "其他";
+        syncCategoryButtons("其他");
+        updateCategoryChoice(false);
+      }
+    }
+    return true;
+  }
+
+  activateInteractiveEnhancements();
+
   form.addEventListener("click", function (event) {
     const chip = event.target.closest?.("[data-recent-merchant]");
     if (!chip || !held || phase !== "editing" || selecting || selectionFailed) return;
-    const merchantInput = form.elements.namedItem("merchant");
-    const categoryInput = form.elements.namedItem("category");
-    if (!merchantInput || merchantInput.readOnly) return;
-    merchantInput.value = chip.dataset.recentMerchant || "";
-    if (categoryInput && !categoryInput.readOnly && chip.dataset.recentCategory) {
-      categoryInput.value = chip.dataset.recentCategory;
-      syncCategoryButtons(categoryInput.value);
-      if (categoryIntent) {
-        categoryIntent.value = categoryOneOff?.checked ? "one_off" : "manual";
-        categoryIntent.disabled = false;
-        omitted.delete("category_choice");
-      }
-    }
+    if (!applyRecentMerchantChip(chip)) return;
     showSummaries();
     try {
       persist("editing");
       notice("已填入常用商家与分类，尚未提交。", "editing");
-    } catch (_) {
-      notice("最新输入未能保留。请勿关闭此页；浏览器存储恢复后可继续提交。", "storage-error");
-    }
-  });
-
-  form.addEventListener("input", function (event) {
-    if ((event.isTrusted || event.ticketboxUserPick) && phase === "editing" && categoryIntent &&
-        (event.target.name === "category" || event.target === categoryOneOff)) {
-      categoryIntent.value = categoryOneOff?.checked ? "one_off" : "manual";
-      categoryIntent.disabled = false;
-      omitted.delete("category_choice");
-    }
-    showSummaries();
-    if (!held || phase !== "editing" || selecting || selectionFailed) return;
-    try {
-      persist("editing");
-      notice("草稿已保留在此浏览器，尚未提交。", "editing");
     } catch (_) {
       notice("最新输入未能保留。请勿关闭此页；浏览器存储恢复后可继续提交。", "storage-error");
     }

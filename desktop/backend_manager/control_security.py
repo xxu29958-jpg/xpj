@@ -26,6 +26,7 @@ REOPEN_RESPONSE_CONTEXT = b"ticketbox-manager-reopen-response-v1\0"
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; "
     "script-src 'self' 'unsafe-inline'; "
+    "script-src-attr 'none'; "
     "style-src 'self' 'unsafe-inline'; "
     "connect-src 'self'; "
     "img-src 'self' data:; "

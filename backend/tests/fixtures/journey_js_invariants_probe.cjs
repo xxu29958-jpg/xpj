@@ -1,0 +1,2092 @@
+/* Direct regression probe for Blocker 2, Blocker 3, Blocker 4, and Nit 1. */
+const vm = require("node:vm");
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+
+const [, , draftsPath, manualEntryPath, drawerPath] = process.argv;
+const draftsSrc = fs.readFileSync(draftsPath, "utf8");
+const manualSrc = fs.readFileSync(manualEntryPath, "utf8");
+const drawerSrc = fs.readFileSync(drawerPath, "utf8");
+const fundingSrc = fs.readFileSync(path.join(path.dirname(manualEntryPath), "expense-funding.js"), "utf8");
+const ackSrc = fs.readFileSync(path.join(path.dirname(manualEntryPath), "manual-draft-ack.js"), "utf8");
+
+function createStorage(entries, state) {
+  return {
+    get length() { return entries.size; },
+    key: i => [...entries.keys()][i],
+    getItem: k => entries.get(k) ?? null,
+    setItem: (k, v) => {
+      if (state.allowThrow && state.throwOnPersist) throw new Error("QuotaExceededError");
+      entries.set(k, v);
+    },
+    removeItem: k => entries.delete(k),
+  };
+}
+
+function createManualElements(refA, withTimeFields) {
+  const names = ["amount_major", "currency_code", "merchant", "category", "spent_at", "note", "home_currency_code"];
+  const defaults = ["18.50", "CNY", "茶馆", "餐饮", "2026-10-08T12:00", "", "CNY"];
+  const elements = Object.fromEntries(names.map((n, i) => [n, {
+    name: n, value: defaults[i], tagName: n === "currency_code" ? "SELECT" : "INPUT",
+    type: "text", disabled: false, readOnly: false, addEventListener() {},
+  }]));
+  elements.client_ref = { name: "client_ref", value: refA, tagName: "INPUT" };
+  elements.category_choice = { name: "category_choice", value: "", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+  elements.category_manual = { name: "category_manual", value: "", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+  elements.category_initial = { name: "category_initial", value: "餐饮", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+  elements.category_one_off = { name: "category_one_off", value: "1", tagName: "INPUT", type: "checkbox", checked: false, disabled: false, readOnly: false, addEventListener() {} };
+  elements.category_one_off_present = { name: "category_one_off_present", value: "1", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+  if (withTimeFields) {
+    elements.time_precision = { name: "time_precision", value: "date_only", tagName: "SELECT" };
+    elements.calendar_revision = { name: "calendar_revision", value: "1", tagName: "INPUT" };
+    elements.user_local_date = { name: "user_local_date", value: "2026-11-27", tagName: "INPUT" };
+    elements.source_timezone = { name: "source_timezone", value: "UTC", tagName: "INPUT" };
+    const offsetChildren = [];
+    elements.source_utc_offset_seconds = {
+      name: "source_utc_offset_seconds", value: "0", tagName: "SELECT", children: offsetChildren,
+      replaceChildren: () => { offsetChildren.length = 0; },
+      appendChild: opt => { offsetChildren.push(opt); },
+    };
+    elements.accounting_date = { name: "accounting_date", value: "2026-11-27", tagName: "INPUT" };
+  }
+  return elements;
+}
+
+function createManualNodes(elements, scope) {
+  const fields = { disabled: false };
+  const submit = { disabled: false };
+  const continueBtn = { tagName: "BUTTON", hidden: false, disabled: false };
+  const status = { textContent: "", hidden: false };
+  const savedText = { textContent: "" };
+  const savedLink = { hidden: true, href: "" };
+  const savedBanner = { hidden: true, querySelector: sel => sel.includes("text") ? savedText : savedLink };
+  const errorBox = { hidden: true, textContent: "" };
+  const result = { hidden: true, href: "" };
+  const summary = { textContent: "" };
+  const options = { open: false, dataset: { startExpanded: "false" }, querySelector: () => summary, contains: () => false };
+  const actions = { hidden: true };
+  const shelf = { hidden: true, querySelector: sel => sel.includes("list") ? { replaceChildren() {}, appendChild() {} } : { textContent: "" } };
+  const recentBox = {
+    hidden: true, children: [],
+    get childElementCount() { return this.children.length; },
+    replaceChildren() { this.children.length = 0; },
+    appendChild(node) { this.children.push(node); },
+  };
+  const selectorMap = [
+    ["manual-original", null], ["edit-fields", fields], ["manual-next-entry", continueBtn],
+    ["submit", submit], ["status", status], ["result", result],
+    ["funding-editor", null], ["recent-merchants", recentBox], ["category-one-off", null],
+  ];
+  const formListeners = {}, buckets = {};
+  const form = {
+    action: "https://ticketbox.test/web/expenses/new",
+    dataset: { manualDraftScope: JSON.stringify(scope), manualDraftResult: "" },
+    elements: { namedItem: n => elements[n] || null },
+    listeners: formListeners,
+    addEventListener: (ev, fn) => {
+      (buckets[ev] ||= []).push(fn);
+      formListeners[ev] = arg => buckets[ev].forEach(f => f(arg));
+    },
+    dispatchEvent: ev => { if (formListeners[ev.type]) formListeners[ev.type](ev); },
+    checkValidity: () => true,
+    reportValidity: () => true,
+    querySelectorAll: sel => (sel === ".manual-expense-options" ? [options] : []),
+    querySelector: sel => {
+      const hit = selectorMap.find(([key]) => sel.includes(key));
+      return hit ? hit[1] : options;
+    },
+  };
+  return { form, fields, submit, actions, shelf, status, savedBanner, errorBox, continueBtn, recentBox };
+}
+
+class FakeManualDOMParser {
+  parseFromString(html) {
+    return {
+      querySelector: sel => {
+        if (sel === "[data-manual-draft-ack]" && html.includes("data-manual-draft-ack")) {
+          const m = html.match(/data-manual-draft-ack='([^']+)'/);
+          return { getAttribute: () => (m ? m[1] : null) };
+        }
+        if (sel === "[data-manual-receipt-check]" && html.includes("data-manual-receipt-check")) {
+          const m = html.match(/data-manual-receipt-check='([^']+)'/);
+          return { getAttribute: () => (m ? m[1] : null) };
+        }
+        if (sel === ".money-value" && html.includes("money-value")) {
+          const m = html.match(/class="money-value">([^<]+)</);
+          return m ? { textContent: m[1] } : null;
+        }
+        if (sel.includes("product-entry") && html.includes("product-entry")) {
+          const m = html.match(/class="product-entry" href="([^"]+)"/);
+          return m ? { getAttribute: () => m[1] } : null;
+        }
+        return null;
+      },
+    };
+  }
+}
+
+function makeManualHarness(opts) {
+  const scope = { datasetId: "ds", clientGeneration: "g1", accountId: "acc", ledgerId: "ldg", deviceId: "dev" };
+  const refA = "a".repeat(32);
+  const refB = "b".repeat(32);
+  const entries = new Map();
+  const state = {
+    allowThrow: false, throwOnPersist: Boolean(opts.throwOnPersist), fetchCalls: 0,
+    resolveBody: null, resolveContinue: null, formDataCurrencyDisabled: null,
+  };
+  const elements = createManualElements(refA, Boolean(opts.withTimeFields));
+  const nodes = createManualNodes(elements, scope);
+  const hash = opts.switchBeforeBody || opts.legacyOmittedDraft ? "#manual-" + refA : "";
+  const winListeners = {};
+  const document = {
+    querySelector: sel => (
+      sel.includes("scope") ? nodes.form : sel.includes("actions") ? nodes.actions :
+      sel.includes("saved-banner") ? nodes.savedBanner : sel.includes("manual-error") ? nodes.errorBox : nodes.shelf
+    ),
+    createElement: () => {
+      const node = { textContent: "", dataset: {}, append() {}, setAttribute() {} };
+      node.closest = sel => (sel === "[data-recent-merchant]" && node.dataset.recentMerchant !== undefined ? node : null);
+      return node;
+    },
+  };
+  const window = {
+    localStorage: createStorage(entries, state),
+    DOMParser: FakeManualDOMParser,
+    FormData: class {
+      constructor() { state.formDataCurrencyDisabled = elements.currency_code.disabled; }
+      set() {}
+    },
+    crypto: { randomUUID: () => "f".repeat(8) + "-1111-4111-8111-" + "e".repeat(12) },
+    location: { href: "https://ticketbox.test/web/expenses/new" + hash, hash },
+    history: { replaceState() {} },
+    listeners: winListeners,
+    addEventListener: (ev, fn) => { winListeners[ev] = fn; },
+    setTimeout: fn => fn(),
+    navigator: opts.noWebLocks ? {} : {
+      locks: {
+        request: (_k, optsOrCb, maybeCb) => Promise.resolve().then(() => (typeof optsOrCb === "function" ? optsOrCb : maybeCb)({})),
+      },
+    },
+    fetch: async url => {
+      state.fetchCalls += 1;
+      if (String(url).includes("/result")) {
+        return { ok: true, text: () => new Promise(r => { state.resolveBody = r; }) };
+      }
+      if (state.customContinueResponse) {
+        return state.customContinueResponse();
+      }
+      if (opts.holdContinueFetch) {
+        await new Promise(r => { state.resolveContinue = r; });
+      }
+      if (opts.deleteBeforeAck) entries.clear();
+      return {
+        ok: true,
+        json: async () => ({
+          ack: { clientRef: elements.client_ref.value, scope },
+          next_client_ref: refB, saved_summary: "18.50 CNY · 茶馆", detail_href: "/web/expenses/1/edit",
+          spent_at: "2026-11-28T00:30:00", user_local_date: "2026-11-28",
+          time_form: opts.timeFormPayload || undefined,
+          funding_accounts: [], recent_merchants: [],
+        }),
+      };
+    },
+  };
+  vm.runInNewContext(draftsSrc, { window });
+  if (opts.switchBeforeBody) {
+    window.TicketboxManualDrafts.save(scope, refA, "submitted", {
+      amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "茶馆", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+    });
+  } else if (opts.legacyOmittedDraft) {
+    window.TicketboxManualDrafts.save(scope, refA, "editing", {
+      amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "旧草稿茶馆", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+    });
+  }
+  if (opts.seedRecentChip) {
+    nodes.recentBox.children.push({ dataset: { recentMerchant: "茶馆", recentCategory: "餐饮" } });
+  }
+  if (!opts.skipAutoMount) {
+    vm.runInNewContext(manualSrc, { window, document, URL, CustomEvent: class { constructor(t) { this.type = t; } } });
+  }
+  return { window, scope, refA, refB, elements, ...nodes, state };
+}
+
+class FakeDrawerDOMParser {
+  parseFromString(html) {
+    return {
+      querySelector: sel => {
+        if (sel === "[data-expense-confirmation]" && html.includes("data-expense-confirmation")) {
+          return { querySelector: s => ({ textContent: s === ".money-value" ? "12.00" : "已确认" }) };
+        }
+        if (sel === "[data-confirmation-next-link]" && html.includes("data-confirmation-next-link")) {
+          const m = html.match(/href="([^"]+)"/);
+          return { getAttribute: k => (k === "href" && m ? m[1] : null) };
+        }
+        return sel === "[data-drawer-form]" && html.includes("data-drawer-form") ? {} : null;
+      },
+    };
+  }
+}
+
+function makeDrawerRows(liveRows, check43, hiddenSnap43, withOutOfBatchRow99, omitRow43 = false) {
+  let row42Click = null;
+  const row42Link = {
+    dataset: { expenseId: "42" },
+    getAttribute: k => (k === "data-fragment-url" ? "/web/expenses/42/edit?fragment=1" : "/web/expenses/42/edit"),
+    setAttribute() {}, addEventListener: (ev, fn) => { if (ev === "click") row42Click = fn; }, closest: () => row42,
+    triggerClick: () => row42Click && row42Click({ target: { tagName: "SPAN" }, preventDefault() {} }),
+  };
+  const row99Link = {
+    dataset: { expenseId: "99" },
+    getAttribute: k => (k === "data-fragment-url" ? "/web/expenses/99/edit?fragment=1" : "/web/expenses/99/edit"),
+    setAttribute() {}, addEventListener() {}, closest: () => row99,
+  };
+  const row43Link = {
+    dataset: { expenseId: "43" },
+    getAttribute: k => (k === "data-fragment-url" ? "/web/expenses/43/edit?fragment=1" : "/web/expenses/43/edit"),
+    setAttribute() {}, addEventListener() {}, closest: () => row43,
+  };
+  const row42 = {
+    dataset: { expenseId: "42" }, getAttribute: () => "42", classList: { remove() {}, add() {} },
+    querySelector: () => row42Link, querySelectorAll: () => [],
+    remove() { liveRows.splice(liveRows.indexOf(row42), 1); },
+  };
+  const row99 = {
+    dataset: { expenseId: "99" }, getAttribute: () => "99", classList: { remove() {}, add() {} },
+    querySelector: () => row99Link, querySelectorAll: () => [],
+    remove() { liveRows.splice(liveRows.indexOf(row99), 1); },
+  };
+  const row43 = {
+    dataset: { expenseId: "43" }, getAttribute: () => "43", classList: { remove() {}, add() {} },
+    querySelector: sel => (sel === ".row-check" ? check43 : row43Link),
+    querySelectorAll: () => [hiddenSnap43],
+    remove() { liveRows.splice(liveRows.indexOf(row43), 1); },
+  };
+  if (omitRow43) liveRows.push(row42, row99);
+  else if (withOutOfBatchRow99) liveRows.push(row42, row99, row43);
+  else liveRows.push(row42, row43);
+  return { row42Link, row99Link, row43Link };
+}
+
+function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, omitRow43 = false) {
+  const state = { assignedHref: null, bulkArg: null, onAccepted: null, acceptedFn: null, version: "4", html: "", positionText: "" };
+  const fragmentFetches = [];
+  const prepended = [];
+  const check43 = { value: "43:4", attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
+  const hiddenSnap43 = { value: "43:4" };
+  const liveRows = [];
+  const { row42Link, row99Link, row43Link } = makeDrawerRows(liveRows, check43, hiddenSnap43, withOutOfBatchRow99, omitRow43);
+  const posNode = { get textContent() { return state.positionText; }, set textContent(v) { state.positionText = v; } };
+  const drawerForm = {
+    dataset: {}, getAttribute: () => null, setAttribute() {}, addEventListener() {},
+    querySelector: () => ({ value: state.version }),
+  };
+  const drawer = {
+    inert: false,
+    get innerHTML() { return state.html; },
+    set innerHTML(v) {
+      state.html = v;
+      const m = String(v).match(/value="(\d+)"/);
+      if (m) state.version = m[1];
+      prepended.length = 0;
+    },
+    prepend(n) { prepended.push(n); }, replaceChildren() {},
+    classList: { contains: () => true, add() {}, remove() {} },
+    setAttribute() {}, closest: () => null, focus() {},
+    querySelector: sel => (
+      sel.includes("expected_row_version") ? { value: state.version } :
+      sel === "[data-drawer-form]" && state.html.includes("data-drawer-form") ? drawerForm : null
+    ),
+    querySelectorAll: sel => (sel === "[data-review-position]" ? [posNode] : []),
+  };
+  const document = {
+    activeElement: null, body: {}, contains: () => false,
+    getElementById: id => (id === "drawer" ? drawer : { classList: { add() {}, remove() {} }, addEventListener() {} }),
+    querySelector: () => null,
+    querySelectorAll: sel => (sel.includes("detail") ? liveRows.map(r => r.querySelector("a")) : [...liveRows]),
+    addEventListener() {},
+    createElement: () => ({ className: "", textContent: "", href: "", setAttribute() {}, append() {} }),
+  };
+  const window = {
+    DOMParser: FakeDrawerDOMParser,
+    TicketboxWeb: { bindReviewFields() {}, initCategoryChoices() {}, initRecognizedEvents() {}, refreshBulkBar: a => { state.bulkArg = a; } },
+    TicketboxExpenseReview: { mount: (_f, o) => { state.onAccepted = o.onAccepted; return { dispose() {}, hasUnretainedInput: () => false }; }, refreshShelf() {} },
+    matchMedia: () => ({ matches: true, addEventListener() {} }),
+    location: { pathname: "/web/pending", search: "", hash: "", href: "https://ticketbox.test/web/pending", assign: u => { state.assignedHref = u; } },
+    history: { state: {}, replaceState() {} }, addEventListener() {}, clearTimeout() {},
+    fetch: async url => {
+      const u = String(url);
+      fragmentFetches.push(u);
+      if (u.includes("/42/edit")) {
+        if (failRow42Fetch) return { ok: false, redirected: false, text: async () => "" };
+        return { ok: true, redirected: false, text: async () => '<form data-drawer-form><input name="expected_row_version" value="4"></form>' };
+      }
+      if (u.includes("/43/edit")) return { ok: true, redirected: false, text: async () => '<form data-drawer-form><input name="expected_row_version" value="9"></form>' };
+      if (u.includes("/99/edit")) return { ok: true, redirected: false, text: async () => '<form data-drawer-form><input name="expected_row_version" value="5"></form>' };
+      return state.acceptedFn(u);
+    },
+  };
+  vm.runInNewContext(drawerSrc, { window, document, URL, fetch: window.fetch, DOMParser: window.DOMParser });
+  window.TicketboxWeb.initDrawer();
+  return { window, state, row42Link, row99Link, row43Link, check43, hiddenSnap43, prepended, fragmentFetches };
+}
+
+(async function main() {
+  const flush = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
+
+  const hQuota = makeManualHarness({ throwOnPersist: true });
+  await flush();
+  hQuota.state.allowThrow = true;
+  hQuota.form.listeners.submit({ submitter: hQuota.continueBtn, preventDefault() {} });
+  await flush();
+  assert.equal(hQuota.state.fetchCalls, 0);
+  assert.ok(hQuota.status.textContent.includes("草稿尚未保留"));
+
+  const hUnack = makeManualHarness({ deleteBeforeAck: true });
+  await flush();
+  const initialRef = hUnack.elements.client_ref.value;
+  hUnack.form.listeners.submit({ submitter: hUnack.continueBtn, preventDefault() {} });
+  await flush();
+  assert.equal(hUnack.savedBanner.hidden, true);
+  assert.equal(hUnack.elements.client_ref.value, initialRef);
+
+  const hRace = makeManualHarness({ switchBeforeBody: true });
+  await flush();
+  hRace.window.TicketboxManualDrafts.save(hRace.scope, hRace.refB, "editing", {
+    amount_major: "99.00", currency_code: "CNY", home_currency_code: "CNY",
+    merchant: "新草稿正在输入", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+  });
+  hRace.window.location.hash = "#manual-" + hRace.refB;
+  hRace.window.listeners.hashchange();
+  await flush();
+  assert.equal(hRace.elements.client_ref.value, hRace.refB);
+  hRace.state.resolveBody(`<div data-manual-draft-ack='${JSON.stringify({ clientRef: hRace.refA, scope: hRace.scope })}'></div>`);
+  await flush();
+  assert.equal(hRace.elements.client_ref.value, hRace.refB);
+  assert.equal(hRace.elements.merchant.value, "新草稿正在输入");
+
+  const dLogin = makeDrawerHarness();
+  dLogin.window.TicketboxWeb.drawerApi.open(dLogin.row42Link);
+  await flush();
+  dLogin.state.acceptedFn = async () => ({ ok: true, redirected: false, text: async () => "<html><body>确认本机身份</body></html>" });
+  await dLogin.state.onAccepted({ next: new URL("https://ticketbox.test/web/expenses/42/confirmation/k1"), values: { command_action: "confirm" } });
+  assert.equal(dLogin.state.assignedHref, "https://ticketbox.test/web/expenses/42/confirmation/k1");
+  assert.equal(dLogin.prepended.length, 0);
+
+  const dAdvance = makeDrawerHarness();
+  dAdvance.window.TicketboxWeb.drawerApi.open(dAdvance.row42Link);
+  await flush();
+  assert.equal(dAdvance.fragmentFetches.filter(u => u.includes("/43/edit")).length, 1);
+  dAdvance.state.acceptedFn = async () => ({
+    ok: true, redirected: false,
+    text: async () => '<section data-expense-confirmation><a href="/web/expenses/43/edit" data-confirmation-next-link>继续核对下一张</a></section>',
+  });
+  await dAdvance.state.onAccepted({ next: new URL("https://ticketbox.test/web/expenses/42/confirmation/k2"), values: { command_action: "confirm" } });
+  assert.equal(dAdvance.fragmentFetches.filter(u => u.includes("/43/edit")).length, 1);
+  assert.equal(dAdvance.check43.value, "43:9");
+  assert.equal(dAdvance.hiddenSnap43.value, "43:9");
+  assert.deepEqual({ ...dAdvance.state.bulkArg }, { id: "43", rowVersion: "9" });
+
+  const hTz = makeManualHarness({
+    withTimeFields: true,
+    timeFormPayload: {
+      wall_time: "2026-11-28T00:30:00",
+      time_precision: "instant",
+      calendar_revision: "2",
+      user_local_date: "2026-11-28",
+      source_timezone: "Asia/Shanghai",
+      source_utc_offset_seconds: "28800",
+      accounting_date: "",
+      offset_options: [],
+      wall_input_type: "datetime-local",
+    },
+  });
+  await flush();
+  hTz.elements.category_choice.value = "manual";
+  hTz.form.listeners.submit({ submitter: hTz.continueBtn, preventDefault() {} });
+  await flush();
+  assert.equal(hTz.elements.client_ref.value, hTz.refB);
+  assert.equal(hTz.elements.category_choice.value, "");
+  assert.equal(hTz.elements.spent_at.value, "2026-11-28T00:30:00");
+  assert.equal(hTz.elements.spent_at.type, "datetime-local");
+  assert.equal(hTz.elements.time_precision.value, "instant");
+  assert.equal(hTz.elements.calendar_revision.value, "2");
+  assert.equal(hTz.elements.user_local_date.value, "2026-11-28");
+  assert.equal(hTz.elements.source_timezone.value, "Asia/Shanghai");
+  assert.equal(hTz.elements.source_utc_offset_seconds.value, "28800");
+  assert.equal(hTz.elements.accounting_date.value, "");
+
+  const hLegacyTz = makeManualHarness({
+    withTimeFields: true,
+    legacyOmittedDraft: true,
+    timeFormPayload: {
+      wall_time: "2026-11-28T00:30:00",
+      time_precision: "instant",
+      calendar_revision: "3",
+      user_local_date: "2026-11-28",
+      source_timezone: "UTC",
+      source_utc_offset_seconds: "0",
+      accounting_date: "",
+      offset_options: [],
+      wall_input_type: "datetime-local",
+    },
+  });
+  await flush();
+  assert.equal(hLegacyTz.elements.source_timezone.disabled, true);
+  hLegacyTz.form.listeners.submit({ submitter: hLegacyTz.continueBtn, preventDefault() {} });
+  await flush();
+  assert.equal(hLegacyTz.elements.client_ref.value, hLegacyTz.refB);
+  assert.equal(hLegacyTz.elements.source_timezone.disabled, false);
+  assert.equal(hLegacyTz.elements.source_timezone.value, "UTC");
+  assert.equal(hLegacyTz.elements.source_utc_offset_seconds.value, "0");
+  assert.equal(hLegacyTz.elements.calendar_revision.value, "3");
+  assert.equal(hLegacyTz.elements.time_precision.value, "instant");
+
+  const dBatch = makeDrawerHarness(true);
+  dBatch.window.TicketboxWeb.drawerApi.openBatch(dBatch.row42Link, ["42", "43"]);
+  await flush();
+  dBatch.row42Link.triggerClick();
+  await flush();
+  assert.equal(dBatch.state.positionText, "第 1 / 2 张");
+  assert.ok(dBatch.fragmentFetches[0].includes("return_batch_ids=42%2C43"));
+  dBatch.state.acceptedFn = async () => ({
+    ok: true, redirected: false,
+    text: async () => '<section data-expense-confirmation><a href="/web/expenses/43/edit?return_batch_ids=42,43" data-confirmation-next-link>继续核对下一张</a></section>',
+  });
+  await dBatch.state.onAccepted({ next: new URL("https://ticketbox.test/web/expenses/42/confirmation/kb1"), values: { command_action: "confirm" } });
+  assert.equal(dBatch.window.TicketboxWeb.drawerApi.currentRow(), dBatch.row43Link);
+  assert.equal(dBatch.state.positionText, "第 2 / 2 张");
+  assert.equal(dBatch.fragmentFetches.filter(u => u.includes("/99/edit")).length, 0);
+  dBatch.state.acceptedFn = async () => ({ ok: true, redirected: false, text: async () => "<section data-expense-confirmation></section>" });
+  await dBatch.state.onAccepted({ next: new URL("https://ticketbox.test/web/expenses/43/confirmation/kb2"), values: { command_action: "confirm" } });
+  assert.equal(dBatch.window.TicketboxWeb.drawerApi.currentRow(), null);
+  assert.equal(dBatch.fragmentFetches.filter(u => u.includes("/99/edit")).length, 0);
+
+  const dOrder = makeDrawerHarness(true);
+  dOrder.window.TicketboxWeb.drawerApi.openBatch(dOrder.row42Link, ["42", "43", "99"]);
+  await flush();
+  dOrder.state.acceptedFn = async () => ({
+    ok: true, redirected: false,
+    text: async () => '<section data-expense-confirmation><a href="/web/expenses/43/edit?return_batch_ids=42,43,99" data-confirmation-next-link>继续核对下一张</a></section>',
+  });
+  await dOrder.state.onAccepted({ next: new URL("https://ticketbox.test/web/expenses/42/confirmation/ko1"), values: { command_action: "confirm" } });
+  assert.equal(dOrder.window.TicketboxWeb.drawerApi.currentRow(), dOrder.row43Link);
+  assert.equal(dOrder.state.positionText, "第 2 / 3 张");
+
+  const dPartial = makeDrawerHarness(true, false, true);
+  dPartial.window.TicketboxWeb.drawerApi.openBatch(dPartial.row42Link, ["42", "43"]);
+  await flush();
+  let partialAcceptedUrl = "";
+  dPartial.state.acceptedFn = async u => {
+    partialAcceptedUrl = u;
+    return { ok: true, redirected: false, text: async () => '<section data-expense-confirmation><a data-confirmation-next-link href="/web/expenses/43/edit?return_batch_ids=42,43">继续核对下一张</a></section>' };
+  };
+  await dPartial.state.onAccepted({ next: new URL("https://ticketbox.test/web/expenses/42/confirmation/kp1"), values: { command_action: "confirm" } });
+  assert.ok(partialAcceptedUrl.includes("return_batch_ids=42%2C43"));
+  assert.ok(dPartial.state.html.includes("data-confirmation-next-link"));
+
+  const dPartialThree = makeDrawerHarness(true, false, true);
+  dPartialThree.window.TicketboxWeb.drawerApi.openBatch(dPartialThree.row42Link, ["42", "43", "99"]);
+  await flush();
+  dPartialThree.state.acceptedFn = async () => ({
+    ok: true, redirected: false,
+    text: async () => '<section data-expense-confirmation><a data-confirmation-next-link href="/web/expenses/43/edit?return_batch_ids=42,43,99">继续核对下一张</a></section>',
+  });
+  await dPartialThree.state.onAccepted({ next: new URL("https://ticketbox.test/web/expenses/42/confirmation/kp3"), values: { command_action: "confirm" } });
+  assert.equal(dPartialThree.window.TicketboxWeb.drawerApi.currentRow(), null);
+  assert.equal(dPartialThree.state.positionText, "第 1 / 3 张");
+  assert.ok(dPartialThree.state.html.includes("/web/expenses/43/edit?return_batch_ids=42,43,99"));
+
+  const dFallback = makeDrawerHarness(true, true);
+  dFallback.window.TicketboxWeb.drawerApi.openBatch(dFallback.row42Link, ["42", "43"]);
+  await flush();
+  assert.ok(String(dFallback.window.location.href).includes("return_batch_ids=42%2C43"));
+
+  const hSelectLock = makeManualHarness({ holdContinueFetch: true, withTimeFields: true });
+  await flush();
+  hSelectLock.form.listeners.submit({ submitter: hSelectLock.continueBtn, preventDefault() {} });
+  await flush();
+  assert.equal(hSelectLock.state.formDataCurrencyDisabled, false);
+  assert.equal(hSelectLock.elements.currency_code.disabled, true);
+  assert.equal(hSelectLock.elements.source_utc_offset_seconds.disabled, true);
+  hSelectLock.state.resolveContinue();
+  await flush();
+  assert.equal(hSelectLock.elements.currency_code.disabled, false);
+
+  function makeDomNode(tag) {
+    const node = {
+      tagName: tag.toUpperCase(), children: [], parent: null, dataset: {}, listeners: {}, options: [],
+      value: "", type: "", checked: false, disabled: false, readOnly: false, textContent: "",
+      add(opt) { this.options.push(opt); },
+      append(...items) {
+        for (const item of items.filter(x => typeof x === "object" && x)) {
+          item.parent = this;
+          this.children.push(item);
+        }
+      },
+      remove() {
+        if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+      },
+      replaceChildren() { this.children.length = 0; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      dispatchEvent(ev) { if (this.listeners[ev.type]) this.listeners[ev.type](ev); },
+      closest: () => null,
+      get childElementCount() { return this.children.length; },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const match = n => (
+          (sel === '[data-funding-amount-key="expense_amount"]' && n.dataset?.fundingAmountKey === "expense_amount") ||
+          (sel === '[data-funding-amount-key="account_amount"]' && n.dataset?.fundingAmountKey === "account_amount") ||
+          (sel === "[data-funding-confirm-legacy]" && Boolean(n.dataset?.fundingConfirmLegacy)) ||
+          (sel === "select" && n.tagName === "SELECT") ||
+          (sel === "button" && n.tagName === "BUTTON") ||
+          (sel === "input, select, button" && ["INPUT", "SELECT", "BUTTON"].includes(n.tagName))
+        );
+        const walk = cur => {
+          for (const ch of cur.children || []) {
+            if (match(ch)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  }
+
+  const rawInput = makeDomNode("input"); rawInput.value = "[]";
+  const amountInput = makeDomNode("input"); amountInput.value = "12.00";
+  const currencySelect = makeDomNode("select"); currencySelect.value = "CNY";
+  const holder = makeDomNode("div");
+  const addBtn = makeDomNode("button");
+  const editor = makeDomNode("div");
+  editor.dataset.accounts = JSON.stringify([
+    { public_id: "acc_cny", name: "人民币卡甲", currency_code: "CNY", row_version: 1, credit_kind: null },
+    { public_id: "acc_cny_b", name: "人民币卡乙", currency_code: "CNY", row_version: 3, credit_kind: null },
+    { public_id: "acc_usd", name: "美元卡", currency_code: "USD", row_version: 2, credit_kind: null },
+  ]);
+  editor.querySelector = sel => (sel === "[data-funding-rows]" ? holder : sel === "[data-funding-add]" ? addBtn : null);
+  const fForm = makeDomNode("form");
+  fForm.dataset = {};
+  fForm.elements = {
+    namedItem: k => ({ funding_json: rawInput, amount_major: amountInput, currency_code: currencySelect }[k] || null),
+  };
+  const fFormListeners = {};
+  fForm.addEventListener = (ev, fn) => { fFormListeners[ev] = fn; };
+  fForm.dispatchEvent = ev => { if (fFormListeners[ev.type]) fFormListeners[ev.type](ev); };
+  editor.closest = () => fForm;
+  const fDoc = {
+    querySelectorAll: sel => (sel === "[data-funding-editor]" ? [editor] : []),
+    createElement: tag => makeDomNode(tag),
+    createTextNode: text => ({ text }),
+  };
+  vm.runInNewContext(fundingSrc, {
+    window: {}, document: fDoc, Event: class { constructor(t) { this.type = t; } },
+    Option: class { constructor(t, v) { this.text = t; this.value = v; } },
+    crypto: { randomUUID: () => "cid-1" },
+  });
+  addBtn.onclick();
+  const picker1 = holder.querySelector("select");
+  picker1.value = "acc_cny";
+  picker1.listeners.change();
+  assert.equal(JSON.parse(rawInput.value)[0].account_amount, "12.00");
+  currencySelect.value = "USD";
+  currencySelect.listeners.change();
+  const switchedCross = JSON.parse(rawInput.value)[0];
+  assert.equal(switchedCross.expense_currency, "USD");
+  assert.equal(switchedCross.account_currency, "CNY");
+  assert.equal(switchedCross.expense_amount, "12.00");
+  assert.equal(switchedCross.account_amount, "");
+  assert.equal(holder.querySelector('[data-funding-amount-key="account_amount"]').value, "");
+  currencySelect.value = "CNY";
+  currencySelect.listeners.change();
+  assert.equal(JSON.parse(rawInput.value)[0].account_amount, "12.00");
+  const picker2 = holder.querySelector("select");
+  picker2.value = "acc_usd";
+  picker2.listeners.change();
+  const switchedAccount = JSON.parse(rawInput.value)[0];
+  assert.equal(switchedAccount.expense_currency, "CNY");
+  assert.equal(switchedAccount.account_currency, "USD");
+  assert.equal(switchedAccount.account_amount, "");
+
+  // Multi-row split -> switch currency -> remove second row -> swap CNY card A -> CNY card B
+  const pickerReset = holder.querySelector("select");
+  pickerReset.value = "acc_cny";
+  pickerReset.listeners.change();
+  assert.equal(JSON.parse(rawInput.value)[0].account_amount, "12.00");
+  addBtn.onclick();
+  assert.equal(JSON.parse(rawInput.value).length, 2);
+  currencySelect.value = "USD";
+  currencySelect.listeners.change();
+  assert.equal(JSON.parse(rawInput.value)[0].expense_currency, "USD");
+  assert.equal(JSON.parse(rawInput.value)[0].account_amount, "");
+  const removeBtns = holder.querySelectorAll("button");
+  removeBtns[removeBtns.length - 1].onclick();
+  assert.equal(JSON.parse(rawInput.value).length, 1);
+  const pickerSwap = holder.querySelector("select");
+  pickerSwap.value = "acc_cny_b";
+  pickerSwap.listeners.change();
+  const afterSplitCollapse = JSON.parse(rawInput.value)[0];
+  assert.equal(afterSplitCollapse.expense_currency, "USD");
+  assert.equal(afterSplitCollapse.account_currency, "CNY");
+  assert.equal(afterSplitCollapse.account_public_id, "acc_cny_b");
+  assert.equal(afterSplitCollapse.account_amount, "");
+
+  // Legacy baseline editing draft (no account_amount_explicit) clears unverified cross-currency debit on restore,
+  // while submitted commands preserve their original payload and explicit Candidate inputs stay retained.
+  const legacyBaselineJson = JSON.stringify([{
+    component_id: "legacy-1", account_public_id: "acc_cny_b", account_row_version: 3,
+    account_currency: "CNY", account_name: "人民币卡乙", expense_currency: "USD",
+    expense_amount: "12.00", account_amount: "12.00",
+  }]);
+  fForm.dataset.manualDraftPhase = "submitted";
+  rawInput.value = legacyBaselineJson;
+  fForm.dispatchEvent({ type: "ticketbox:manual-restored" });
+  assert.equal(rawInput.value, legacyBaselineJson);
+
+  fForm.dataset.manualDraftPhase = "editing";
+  fForm.dispatchEvent({ type: "ticketbox:manual-restored" });
+  assert.equal(JSON.parse(rawInput.value)[0].account_amount, "");
+  assert.equal(holder.querySelector('[data-funding-amount-key="account_amount"]').value, "");
+
+  const crossInput = holder.querySelector('[data-funding-amount-key="account_amount"]');
+  crossInput.value = "86.40";
+  crossInput.listeners.input();
+  const explicitSavedJson = rawInput.value;
+  assert.equal(JSON.parse(explicitSavedJson)[0].account_amount_explicit, true);
+  rawInput.value = "[]";
+  fForm.dispatchEvent({ type: "ticketbox:manual-restored" });
+  rawInput.value = explicitSavedJson;
+  fForm.dispatchEvent({ type: "ticketbox:manual-restored" });
+  assert.equal(JSON.parse(rawInput.value)[0].account_amount, "86.40");
+  assert.equal(holder.querySelector('[data-funding-amount-key="account_amount"]').value, "86.40");
+
+  // Full integrated 3-script (manual-drafts + manual-entry + expense-funding) single mount
+  const hInt = makeManualHarness({ skipAutoMount: true });
+  const intHolder = makeDomNode("div");
+  const intAdd = makeDomNode("button");
+  const intEditor = makeDomNode("div");
+  intEditor.dataset.accounts = editor.dataset.accounts;
+  intEditor.querySelector = sel => (sel === "[data-funding-rows]" ? intHolder : sel === "[data-funding-add]" ? intAdd : null);
+  intEditor.closest = () => hInt.form;
+  hInt.elements.funding_json = {
+    name: "funding_json", value: "[]", tagName: "INPUT", type: "hidden", disabled: false, readOnly: false,
+    dispatchEvent() {},
+    closest: sel => (sel === "fieldset:disabled" && hInt.fields.disabled ? hInt.fields : null),
+  };
+  vm.runInNewContext(manualSrc, {
+    window: hInt.window,
+    document: {
+      querySelector: sel => (
+        sel.includes("scope") ? hInt.form : sel.includes("actions") ? hInt.actions :
+        sel.includes("saved-banner") ? hInt.savedBanner : sel.includes("manual-error") ? hInt.errorBox : hInt.shelf
+      ),
+      createElement: tag => makeDomNode(tag),
+    },
+    URL,
+    CustomEvent: class { constructor(t) { this.type = t; } },
+  });
+  vm.runInNewContext(fundingSrc, {
+    window: hInt.window,
+    document: { querySelectorAll: sel => (sel === "[data-funding-editor]" ? [intEditor] : []), createElement: tag => makeDomNode(tag), createTextNode: text => ({ text }) },
+    Event: class { constructor(t) { this.type = t; } },
+    Option: class { constructor(t, v) { this.text = t; this.value = v; } },
+    crypto: { randomUUID: () => "cid-int" },
+  });
+  await flush();
+
+  const refLegacyEdit = "c".repeat(32);
+  hInt.window.TicketboxManualDrafts.save(hInt.scope, refLegacyEdit, "editing", {
+    amount_major: "12.00", currency_code: "USD", home_currency_code: "USD",
+    merchant: "跨境旧稿", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+    funding_json: legacyBaselineJson,
+  });
+  hInt.window.location.hash = "#manual-" + refLegacyEdit;
+  hInt.window.listeners.hashchange();
+  await flush();
+  assert.equal(hInt.fields.disabled, false);
+  assert.equal(JSON.parse(hInt.elements.funding_json.value)[0].account_amount, "");
+  assert.equal(intHolder.querySelector('[data-funding-amount-key="account_amount"]').value, "");
+  hInt.form.listeners.submit({ submitter: hInt.submit, preventDefault() {} });
+  assert.equal(JSON.parse(hInt.window.TicketboxManualDrafts.read(refLegacyEdit).values.funding_json)[0].account_amount, "");
+
+  const refLegacySub = "d".repeat(32);
+  hInt.window.TicketboxManualDrafts.save(hInt.scope, refLegacySub, "submitted", {
+    amount_major: "12.00", currency_code: "USD", home_currency_code: "USD",
+    merchant: "已提交旧命令", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+    funding_json: legacyBaselineJson,
+  });
+  hInt.window.location.hash = "#manual-" + refLegacySub;
+  hInt.window.listeners.hashchange();
+  await flush();
+  assert.equal(hInt.elements.funding_json.value, legacyBaselineJson);
+
+  const refExplicitEdit = "e".repeat(32);
+  hInt.window.TicketboxManualDrafts.save(hInt.scope, refExplicitEdit, "editing", {
+    amount_major: "12.00", currency_code: "USD", home_currency_code: "USD",
+    merchant: "显式跨币稿", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+    funding_json: explicitSavedJson,
+  });
+  hInt.window.location.hash = "#manual-" + refExplicitEdit;
+  hInt.window.listeners.hashchange();
+  await flush();
+  assert.equal(JSON.parse(hInt.elements.funding_json.value)[0].account_amount, "86.40");
+  assert.equal(intHolder.querySelector('[data-funding-amount-key="account_amount"]').value, "86.40");
+
+  // R27-A1: Pre-upgrade Baseline editing draft with manually entered cross-currency account_amount="86.40"
+  // (no account_amount_explicit) keeps 86.40 visible & recoverable even after editing ONLY note and reloading!
+  const refBaselineManualCross = "9".repeat(32);
+  const baselineManualCrossJson = JSON.stringify([{
+    component_id: "legacy-manual-cross", account_public_id: "acc_cny_b", account_row_version: 3,
+    account_currency: "CNY", account_name: "人民币卡乙", expense_currency: "USD",
+    expense_amount: "12.00", account_amount: "86.40",
+  }]);
+  hInt.window.TicketboxManualDrafts.save(hInt.scope, refBaselineManualCross, "editing", {
+    amount_major: "12.00", currency_code: "USD", home_currency_code: "USD",
+    merchant: "基线手填跨币店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+    funding_json: baselineManualCrossJson,
+  });
+  hInt.window.location.hash = "#manual-" + refBaselineManualCross;
+  hInt.window.listeners.hashchange();
+  await flush();
+  // Unconfirmed account_amount stays "" for submission validation, while legacy_unconfirmed_account_amount keeps "86.40":
+  assert.equal(JSON.parse(hInt.elements.funding_json.value)[0].account_amount, "");
+  assert.equal(JSON.parse(hInt.elements.funding_json.value)[0].legacy_unconfirmed_account_amount, "86.40");
+  // User edits ONLY note -> persist("editing") writes to localStorage:
+  hInt.elements.note.value = "只改备注不丢失原手填扣款额";
+  hInt.form.listeners.input({ target: hInt.elements.note });
+  await flush();
+  const persistedAfterNote = JSON.parse(hInt.window.TicketboxManualDrafts.read(refBaselineManualCross).values.funding_json)[0];
+  assert.equal(persistedAfterNote.account_amount, "");
+  assert.equal(persistedAfterNote.legacy_unconfirmed_account_amount, "86.40");
+  // Bounce away and reopen #manual-<ref> to simulate reload:
+  hInt.window.location.hash = "#manual-" + refExplicitEdit;
+  hInt.window.listeners.hashchange();
+  await flush();
+  hInt.window.location.hash = "#manual-" + refBaselineManualCross;
+  hInt.window.listeners.hashchange();
+  await flush();
+  const reopenedInput = intHolder.querySelector('[data-funding-amount-key="account_amount"]');
+  const confirmLegacyBtn = intHolder.querySelector("[data-funding-confirm-legacy]");
+  assert.equal(hInt.elements.note.value, "只改备注不丢失原手填扣款额");
+  assert.equal(reopenedInput.value, "");
+  assert.ok(reopenedInput.placeholder.includes("86.40"));
+  assert.ok(confirmLegacyBtn && confirmLegacyBtn.textContent.includes("86.40 CNY"));
+  // Clicking confirm button restores "86.40" as explicit and persists to localStorage:
+  confirmLegacyBtn.onclick();
+  hInt.form.listeners.input({ target: hInt.elements.funding_json });
+  await flush();
+  assert.equal(intHolder.querySelector('[data-funding-amount-key="account_amount"]').value, "86.40");
+  assert.equal(intHolder.querySelector("[data-funding-confirm-legacy]"), null);
+  const confirmedStored = JSON.parse(hInt.window.TicketboxManualDrafts.read(refBaselineManualCross).values.funding_json)[0];
+  assert.equal(confirmedStored.account_amount, "86.40");
+  assert.equal(confirmedStored.account_amount_explicit, true);
+  assert.equal(confirmedStored.legacy_unconfirmed_account_amount, undefined);
+
+  // R28-N1: Typing a manual replacement ("90.00") immediately removes [data-funding-confirm-legacy] from DOM:
+  const refReplaceCross = "7".repeat(32);
+  hInt.window.TicketboxManualDrafts.save(hInt.scope, refReplaceCross, "editing", {
+    amount_major: "12.00", currency_code: "USD", home_currency_code: "USD",
+    merchant: "改填跨币店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+    funding_json: baselineManualCrossJson,
+  });
+  hInt.window.location.hash = "#manual-" + refReplaceCross;
+  hInt.window.listeners.hashchange();
+  await flush();
+  assert.notEqual(intHolder.querySelector("[data-funding-confirm-legacy]"), null);
+  const replaceInput = intHolder.querySelector('[data-funding-amount-key="account_amount"]');
+  replaceInput.value = "90.00";
+  replaceInput.listeners.input();
+  hInt.form.listeners.input({ target: hInt.elements.funding_json });
+  await flush();
+  assert.equal(intHolder.querySelector("[data-funding-confirm-legacy]"), null);
+  assert.equal(JSON.parse(hInt.window.TicketboxManualDrafts.read(refReplaceCross).values.funding_json)[0].account_amount, "90.00");
+
+  async function verifyRound11CategoryInvariants() {
+    const hCat = makeManualHarness({ seedRecentChip: true });
+    await flush();
+    assert.equal(hCat.elements.category_one_off_present.disabled, true);
+    assert.equal(hCat.elements.category_initial.disabled, true);
+    assert.equal(hCat.recentBox.hidden, false);
+
+    const hNoLocks = makeManualHarness({ noWebLocks: true, seedRecentChip: true });
+    await flush();
+    assert.equal(hNoLocks.recentBox.hidden, true);
+    assert.equal(hNoLocks.elements.category_one_off_present.disabled, false);
+    assert.equal(hNoLocks.elements.category_initial.disabled, false);
+    hNoLocks.elements.category.value = "商务招待";
+    hNoLocks.form.listeners.input({ isTrusted: true, target: hNoLocks.elements.category });
+    hNoLocks.elements.category_one_off.checked = true;
+    hNoLocks.form.listeners.input({ isTrusted: true, target: hNoLocks.elements.category_one_off });
+    assert.equal(hNoLocks.elements.category_manual.value, "1");
+    assert.equal(hNoLocks.elements.category_choice.value, "one_off");
+    hNoLocks.elements.category_one_off.checked = false;
+    hNoLocks.form.listeners.input({ isTrusted: true, target: hNoLocks.elements.category_one_off });
+    assert.equal(hNoLocks.elements.category_choice.value, "manual");
+
+    // R11-B1: manual pick -> check one_off -> 422 rejected -> uncheck one_off restores "manual"
+    hCat.elements.category.value = "商务招待";
+    hCat.form.listeners.input({ isTrusted: true, target: hCat.elements.category });
+    assert.equal(hCat.elements.category_choice.value, "manual");
+    assert.equal(hCat.elements.category_manual.value, "1");
+
+    hCat.elements.category_one_off.checked = true;
+    hCat.form.listeners.input({ isTrusted: true, target: hCat.elements.category_one_off });
+    assert.equal(hCat.elements.category_choice.value, "one_off");
+    assert.equal(hCat.elements.category_manual.value, "1");
+
+    hCat.state.customContinueResponse = () => ({
+      ok: false,
+      json: async () => ({ error: "金额格式不正确", draft_result: "rejected" }),
+    });
+    hCat.form.listeners.submit({ submitter: hCat.continueBtn, preventDefault() {} });
+    await flush();
+    assert.equal(hCat.elements.category_choice.value, "one_off");
+    assert.equal(hCat.elements.category_one_off.checked, true);
+
+    hCat.elements.category_one_off.checked = false;
+    hCat.form.listeners.input({ isTrusted: true, target: hCat.elements.category_one_off });
+    assert.equal(hCat.elements.category_choice.value, "manual");
+
+    // Also across pageshow (bfcache / draft restore) while checked as one_off
+    hCat.elements.category_one_off.checked = true;
+    hCat.form.listeners.input({ isTrusted: true, target: hCat.elements.category_one_off });
+    hCat.window.listeners.pagehide({ persisted: true });
+    hCat.window.listeners.pageshow({ persisted: true });
+    await flush();
+    assert.equal(hCat.elements.category_one_off.checked, true);
+    hCat.elements.category_one_off.checked = false;
+    hCat.form.listeners.input({ isTrusted: true, target: hCat.elements.category_one_off });
+    assert.equal(hCat.elements.category_choice.value, "manual");
+
+    // Continue to Entry #2 (carried category "商务招待"): check & 422 & uncheck keeps "" (no fabricated manual)
+    hCat.state.customContinueResponse = () => ({
+      ok: true,
+      json: async () => ({
+        ack: { clientRef: hCat.elements.client_ref.value, scope: hCat.scope },
+        next_client_ref: "9".repeat(32), saved_summary: "21.00 CNY · 会所", detail_href: "/web/expenses/9/edit",
+        spent_at: "2026-11-28T01:00:00", user_local_date: "2026-11-28",
+        funding_accounts: [],
+        recent_merchants: [{ merchant: "新会所", category: "" }, { merchant: "地铁", category: "交通" }],
+      }),
+    });
+    hCat.form.listeners.submit({ submitter: hCat.continueBtn, preventDefault() {} });
+    await flush();
+    assert.equal(hCat.elements.category.value, "商务招待");
+    assert.equal(hCat.elements.category_choice.value, "");
+    assert.equal(hCat.elements.category_manual.value, "");
+
+    hCat.elements.category_one_off.checked = true;
+    hCat.form.listeners.input({ isTrusted: true, target: hCat.elements.category_one_off });
+    hCat.state.customContinueResponse = () => ({
+      ok: false,
+      json: async () => ({ error: "金额格式不正确", draft_result: "rejected" }),
+    });
+    hCat.form.listeners.submit({ submitter: hCat.continueBtn, preventDefault() {} });
+    await flush();
+    hCat.elements.category_one_off.checked = false;
+    hCat.form.listeners.input({ isTrusted: true, target: hCat.elements.category_one_off });
+    assert.equal(hCat.elements.category_choice.value, "");
+
+    // R11-B3: clicking recent merchant whose prior category was one_off (category === "") fills merchant without leaking category
+    const [chipOneOff, chipMetro] = hCat.recentBox.children;
+    hCat.form.listeners.click({ target: chipMetro });
+    assert.equal(hCat.elements.merchant.value, "地铁");
+    assert.equal(hCat.elements.category.value, "交通");
+    assert.equal(hCat.elements.category_choice.value, "");
+
+    hCat.form.listeners.click({ target: chipOneOff });
+    assert.equal(hCat.elements.merchant.value, "新会所");
+    assert.equal(hCat.elements.category.value, "其他");
+    assert.equal(hCat.elements.category_choice.value, "");
+
+    hCat.elements.category.value = "办公";
+    hCat.form.listeners.input({ isTrusted: true, target: hCat.elements.category });
+    hCat.form.listeners.click({ target: chipOneOff });
+    assert.equal(hCat.elements.merchant.value, "新会所");
+    assert.equal(hCat.elements.category.value, "办公");
+    assert.equal(hCat.elements.category_choice.value, "manual");
+  }
+
+  async function verifyConflictedDraftNeverAutoDeletes() {
+    const hConf = makeManualHarness({});
+    await flush();
+    const conflictRef = hConf.elements.client_ref.value;
+    hConf.elements.amount_major.value = "22.00";
+    hConf.form.listeners.input({ isTrusted: true, target: hConf.elements.amount_major });
+    hConf.state.customContinueResponse = () => ({
+      ok: false,
+      json: async () => ({
+        error: "幂等键已被另一请求使用，请勿复用。",
+        error_code: "idempotency_key_reused",
+        draft_result: "blocked",
+      }),
+    });
+    hConf.form.listeners.submit({ submitter: hConf.continueBtn, preventDefault() {} });
+    await flush();
+    assert.equal(hConf.form.dataset.manualDraftState, "blocked");
+    assert.equal(hConf.window.TicketboxManualDrafts.read(conflictRef).phase, "blocked");
+    assert.equal(hConf.window.TicketboxManualDrafts.read(conflictRef).serverResult, "conflict");
+    assert.equal(hConf.window.TicketboxManualDrafts.acknowledge({ scope: hConf.scope, clientRef: conflictRef }), false);
+
+    // Reopen via pageshow while /result would return an 11.00 CNY receipt for the same client_ref:
+    const callsBeforeConflictReopen = hConf.state.fetchCalls;
+    hConf.window.location.hash = "#manual-" + conflictRef;
+    hConf.window.listeners.pagehide({ persisted: true });
+    hConf.window.listeners.pageshow({ persisted: true });
+    await flush();
+    assert.equal(hConf.state.fetchCalls, callsBeforeConflictReopen);
+    assert.equal(hConf.form.dataset.manualDraftState, "blocked");
+    assert.equal(hConf.savedBanner.hidden, true);
+    assert.equal(hConf.elements.amount_major.value, "22.00");
+    assert.equal(hConf.window.TicketboxManualDrafts.read(conflictRef).values.amount_major, "22.00");
+
+    // R17-B1: Unproven or conflicted receipt check (different funding account, date, or manual->one_off)
+    // MUST NEVER delete draft on either manual-entry.js OR manual-draft-ack.js.
+    const refDiffAcct = "7".repeat(32);
+    const acctBJson = JSON.stringify([{
+      component_id: "c1", account_public_id: "acc_b", account_row_version: 1,
+      account_currency: "CNY", account_name: "卡B", expense_currency: "CNY", expense_amount: "18.50", account_amount: "18.50",
+    }]);
+    hConf.window.TicketboxManualDrafts.save(hConf.scope, refDiffAcct, "submitted", {
+      amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "茶馆", category: "餐饮", spent_at: "2026-10-08T12:00", note: "", funding_json: acctBJson,
+    });
+    // Landing ack with unproven check and no verification proof -> fail-closed, preserves draft!
+    let handoffCalls = 0;
+    const ackNode = { getAttribute: () => JSON.stringify({ scope: hConf.scope, clientRef: refDiffAcct }) };
+    const unprovenNode = { getAttribute: () => JSON.stringify({ status: "unproven", verifyHref: "", checkedValues: "" }) };
+    vm.runInNewContext(ackSrc, {
+      window: { ...hConf.window, TicketboxManualOriginal: { handoff: async () => { handoffCalls += 1; return ""; } }, TicketboxDraftFiles: { remove: async () => {} } },
+      document: {
+        querySelector: sel => (sel === "[data-manual-draft-ack]" ? ackNode : sel === "[data-manual-receipt-check]" ? unprovenNode : { hidden: true }),
+      },
+      URL,
+    });
+    await flush();
+    assert.equal(handoffCalls, 0);
+    assert.equal(JSON.parse(hConf.window.TicketboxManualDrafts.read(refDiffAcct).values.funding_json)[0].account_public_id, "acc_b");
+
+    // R18-B1 + R18-B3 + R19-N1: Stale /result link whose initial HTML has status="matched" for Account A
+    // MUST NOT trust Account A's status when in-lock localStorage holds Account B, and MUST sync topbar label + href!
+    const staleAcctAValues = JSON.stringify({
+      ...hConf.window.TicketboxManualDrafts.read(refDiffAcct).values,
+      funding_json: JSON.stringify([{ component_id: "c1", account_public_id: "acc_a", account_row_version: 1 }]),
+    });
+    const staleOrigHref = "https://ticketbox.test/web/expenses/new#manual-" + refDiffAcct;
+    const staleMatchedNode = {
+      getAttribute: () => JSON.stringify({
+        status: "matched", checkedValues: staleAcctAValues,
+        verifyHref: "https://ticketbox.test/web/expenses/new/result",
+        originalHref: staleOrigHref,
+        returnHref: "/web/confirmed?ledger_id=ldg",
+        returnLabel: "返回流水",
+      }),
+    };
+    const resMark = { hidden: false };
+    const resHeading = { textContent: "这笔记录，已保存" };
+    const resNotice = { hidden: true, textContent: "" };
+    const resCaption = { hidden: true };
+    let retryClickHandler = null;
+    const resRetry = {
+      hidden: true,
+      href: "",
+      addEventListener: (ev, fn) => { if (ev === "click") retryClickHandler = fn; },
+    };
+    const resPrimary = { href: "/web/confirmed?ledger_id=ldg", textContent: "完成并返回" };
+    const resTopbarLabel = { textContent: "返回流水" };
+    const resTopbar = { href: "/web/confirmed?ledger_id=ldg", querySelector: s => (s === "[data-task-return-label]" ? resTopbarLabel : null) };
+    const resAckStatus = { hidden: true, textContent: "" };
+    const makeResultDoc = checkNodeObj => ({
+      querySelector: sel => (
+        sel === "[data-manual-draft-ack]" ? ackNode :
+        sel === "[data-manual-receipt-check]" ? checkNodeObj :
+        sel === "[data-manual-result-mark]" ? resMark :
+        sel === "[data-manual-result-heading]" ? resHeading :
+        sel === "[data-manual-result-conflict-notice]" ? resNotice :
+        sel === "[data-manual-result-receipt-caption]" ? resCaption :
+        sel === "[data-manual-result-retry]" ? resRetry :
+        sel === "[data-manual-result-primary-action]" ? resPrimary :
+        sel === ".product-topbar a.product-button" ? resTopbar :
+        sel === "[data-manual-draft-ack-status]" ? resAckStatus : { hidden: true }
+      ),
+    });
+    let verifyFetchCount = 0;
+    const staleWindow = {
+      ...hConf.window,
+      fetch: async u => {
+        verifyFetchCount += 1;
+        const dv = new URL(u).searchParams.get("draft_values") || "";
+        const payload = JSON.stringify({ status: "conflict", checkedValues: dv });
+        return { ok: true, text: async () => `<span data-manual-receipt-check='${payload}'></span>` };
+      },
+      TicketboxManualOriginal: { handoff: async () => { handoffCalls += 1; return ""; } },
+      TicketboxDraftFiles: { remove: async () => {} },
+    };
+    vm.runInNewContext(ackSrc, { window: staleWindow, document: makeResultDoc(staleMatchedNode), URL });
+    await flush();
+    assert.equal(verifyFetchCount, 1);
+    assert.equal(handoffCalls, 0);
+    assert.equal(hConf.window.TicketboxManualDrafts.read(refDiffAcct).serverResult, "conflict");
+    assert.equal(JSON.parse(hConf.window.TicketboxManualDrafts.read(refDiffAcct).values.funding_json)[0].account_public_id, "acc_b");
+    assert.equal(resMark.hidden, true);
+    assert.equal(resHeading.textContent, "这份草稿与已保存回执不一致，尚未保存");
+    assert.equal(resNotice.hidden, false);
+    assert.equal(resCaption.hidden, false);
+    assert.equal(resRetry.hidden, true);
+    assert.equal(resPrimary.textContent, "返回原稿");
+    assert.equal(resPrimary.href, staleOrigHref);
+    assert.equal(resTopbarLabel.textContent, "返回原稿");
+    assert.equal(resTopbar.href, staleOrigHref);
+
+    // R19-B3 (HTTP 503 + network throw): Stale matched /result when secondary verification fails MUST show unproven,
+    // preserve Account B unmarked, expose retry + return to draft, and NEVER claim saved!
+    for (const mode of ["http503", "netThrow"]) {
+      const recReset = JSON.parse(hConf.window.localStorage.getItem(hConf.window.TicketboxManualDrafts.key(refDiffAcct)));
+      delete recReset.serverResult;
+      recReset.phase = "submitted";
+      hConf.window.localStorage.setItem(hConf.window.TicketboxManualDrafts.key(refDiffAcct), JSON.stringify(recReset));
+      resMark.hidden = false;
+      resHeading.textContent = "这笔记录，已保存";
+      resNotice.hidden = true;
+      resCaption.hidden = true;
+      resRetry.hidden = true;
+      resPrimary.href = "/web/confirmed?ledger_id=ldg";
+      resPrimary.textContent = "完成并返回";
+      resTopbar.href = "/web/confirmed?ledger_id=ldg";
+      resTopbarLabel.textContent = "返回流水";
+      resAckStatus.hidden = true;
+      resAckStatus.textContent = "";
+      vm.runInNewContext(ackSrc, {
+        window: {
+          ...hConf.window,
+          fetch: async () => {
+            if (mode === "netThrow") throw new TypeError("Failed to fetch");
+            return { ok: false, status: 503, text: async () => "unavailable" };
+          },
+          TicketboxManualOriginal: { handoff: async () => { handoffCalls += 1; return ""; } },
+          TicketboxDraftFiles: { remove: async () => {} },
+        },
+        document: makeResultDoc(staleMatchedNode),
+        URL,
+      });
+      await flush();
+      assert.equal(handoffCalls, 0);
+      assert.equal(hConf.window.TicketboxManualDrafts.read(refDiffAcct).phase, "submitted");
+      assert.equal(hConf.window.TicketboxManualDrafts.read(refDiffAcct).serverResult, undefined);
+      assert.equal(resMark.hidden, true);
+      assert.equal(resHeading.textContent, "当前草稿尚未核实保存结果");
+      assert.equal(resNotice.hidden, false);
+      assert.ok(resNotice.textContent.includes("尚未完成与首次回执的核对"));
+      assert.equal(resCaption.hidden, false);
+      assert.equal(resRetry.hidden, false);
+      assert.ok(resRetry.href.includes("draft_values="));
+      assert.equal(resPrimary.textContent, "返回原稿");
+      assert.equal(resPrimary.href, staleOrigHref);
+      assert.equal(resTopbarLabel.textContent, "返回原稿");
+      assert.equal(resTopbar.href, staleOrigHref);
+      assert.equal(resAckStatus.hidden, true);
+      assert.ok(!resAckStatus.textContent.includes("账单已保存"));
+    }
+
+    // R20-B1 + R20-B2: While waiting on Web Lock OR while secondary fetch is in-flight, page MUST show
+    // "正在核实当前草稿保存结果" + "返回原稿" (NEVER "这笔记录，已保存"); persistent 503 retry click prevents
+    // navigation and keeps recovery surface, then clearing 503 + clicking retry resolves terminal state!
+    {
+      const recWait = JSON.parse(hConf.window.localStorage.getItem(hConf.window.TicketboxManualDrafts.key(refDiffAcct)));
+      delete recWait.serverResult;
+      recWait.phase = "submitted";
+      hConf.window.localStorage.setItem(hConf.window.TicketboxManualDrafts.key(refDiffAcct), JSON.stringify(recWait));
+      resMark.hidden = false;
+      resHeading.textContent = "这笔记录，已保存";
+      resNotice.hidden = true;
+      resCaption.hidden = true;
+      resRetry.hidden = true;
+      resPrimary.href = "/web/confirmed?ledger_id=ldg";
+      resPrimary.textContent = "完成并返回";
+      resTopbar.href = "/web/confirmed?ledger_id=ldg";
+      resTopbarLabel.textContent = "返回流水";
+      retryClickHandler = null;
+
+      let releaseContendedLock = null;
+      let resolveSecondaryFetch = null;
+      let r20Fetches = 0;
+      let serverDown = true;
+      vm.runInNewContext(ackSrc, {
+        window: {
+          ...hConf.window,
+          navigator: {
+            locks: {
+              request: (_k, optsOrCb, maybeCb) => {
+                if (typeof optsOrCb === "object" && optsOrCb && optsOrCb.ifAvailable && !releaseContendedLock) {
+                  return Promise.resolve().then(() => maybeCb(null));
+                }
+                const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
+                if (!releaseContendedLock) {
+                  return new Promise(r => { releaseContendedLock = () => Promise.resolve().then(() => cb({})).then(r); });
+                }
+                return Promise.resolve().then(() => cb({}));
+              },
+            },
+          },
+          fetch: u => {
+            r20Fetches += 1;
+            if (r20Fetches === 1) {
+              return new Promise(r => {
+                resolveSecondaryFetch = () => r({ ok: false, status: 503, text: async () => "unavailable" });
+              });
+            }
+            if (serverDown) return Promise.resolve({ ok: false, status: 503, text: async () => "unavailable" });
+            const dv = new URL(u).searchParams.get("draft_values") || "";
+            const payload = JSON.stringify({ status: "conflict", checkedValues: dv });
+            return Promise.resolve({ ok: true, text: async () => `<span data-manual-receipt-check='${payload}'></span>` });
+          },
+          TicketboxManualOriginal: { handoff: async () => { handoffCalls += 1; return ""; } },
+          TicketboxDraftFiles: { remove: async () => {} },
+        },
+        document: makeResultDoc(staleMatchedNode),
+        URL,
+      });
+      await flush();
+      // 1) Waiting on contended Web Lock:
+      assert.equal(r20Fetches, 0);
+      assert.equal(handoffCalls, 0);
+      assert.equal(resMark.hidden, true);
+      assert.equal(resHeading.textContent, "正在核实当前草稿保存结果");
+      assert.equal(resCaption.hidden, false);
+      assert.equal(resRetry.hidden, true);
+      assert.equal(resPrimary.textContent, "返回原稿");
+      assert.equal(resPrimary.href, staleOrigHref);
+      assert.equal(resTopbarLabel.textContent, "返回原稿");
+      assert.equal(resTopbar.href, staleOrigHref);
+
+      // 2) Lock released -> secondary fetch in-flight:
+      releaseContendedLock();
+      await flush();
+      assert.equal(r20Fetches, 1);
+      assert.equal(resHeading.textContent, "正在核实当前草稿保存结果");
+      assert.equal(resPrimary.textContent, "返回原稿");
+      assert.equal(resRetry.hidden, true);
+
+      // 3) Secondary fetch returns 503:
+      resolveSecondaryFetch();
+      await flush();
+      assert.equal(resHeading.textContent, "当前草稿尚未核实保存结果");
+      assert.equal(resRetry.hidden, false);
+      assert.equal(resPrimary.textContent, "返回原稿");
+
+      // 4) Persistent 503 -> click retry prevents full-page navigation and stays on recovery surface:
+      let prevented = false;
+      retryClickHandler({ preventDefault: () => { prevented = true; } });
+      await flush();
+      assert.equal(prevented, true);
+      assert.equal(r20Fetches, 2);
+      assert.equal(resHeading.textContent, "当前草稿尚未核实保存结果");
+      assert.equal(resCaption.hidden, false);
+      assert.equal(resRetry.hidden, false);
+      assert.equal(resPrimary.textContent, "返回原稿");
+      assert.equal(hConf.window.TicketboxManualDrafts.read(refDiffAcct).phase, "submitted");
+
+      // 5) Server recovers -> click retry resolves conflict in-place:
+      serverDown = false;
+      retryClickHandler({ preventDefault: () => {} });
+      await flush();
+      assert.equal(r20Fetches, 3);
+      assert.equal(resHeading.textContent, "这份草稿与已保存回执不一致，尚未保存");
+      assert.equal(resRetry.hidden, true);
+      assert.equal(resPrimary.textContent, "返回原稿");
+      assert.equal(hConf.window.TicketboxManualDrafts.read(refDiffAcct).serverResult, "conflict");
+    }
+
+    // R19-B2: Stale conflict /result URL (carrying Account B) while in-lock draft & receipt are Account A
+    // MUST switch UI from conflict to proven saved and retire the Account A draft!
+    const refStaleConf = "9".repeat(32);
+    const acctADraftVals = {
+      ...hConf.window.TicketboxManualDrafts.read(refDiffAcct).values,
+      funding_json: JSON.stringify([{ component_id: "c1", account_public_id: "acc_a", account_row_version: 1 }]),
+    };
+    const staleAcctBValsRaw = JSON.stringify(hConf.window.TicketboxManualDrafts.read(refDiffAcct).values);
+    hConf.window.TicketboxManualDrafts.save(hConf.scope, refStaleConf, "submitted", acctADraftVals);
+    const staleConflictCheckNode = {
+      getAttribute: () => JSON.stringify({
+        status: "conflict", checkedValues: staleAcctBValsRaw,
+        verifyHref: "https://ticketbox.test/web/expenses/new/result",
+        originalHref: "https://ticketbox.test/web/expenses/new#manual-" + refStaleConf,
+        returnHref: "/web/confirmed?ledger_id=ldg",
+        returnLabel: "返回流水",
+      }),
+    };
+    const ackStaleConfNode = { getAttribute: () => JSON.stringify({ scope: hConf.scope, clientRef: refStaleConf }) };
+    resMark.hidden = true;
+    resHeading.textContent = "这份草稿与已保存回执不一致，尚未保存";
+    resNotice.hidden = false;
+    resCaption.hidden = false;
+    resRetry.hidden = true;
+    resPrimary.href = "https://ticketbox.test/web/expenses/new#manual-" + refStaleConf;
+    resPrimary.textContent = "返回原稿";
+    resTopbar.href = resPrimary.href;
+    resTopbarLabel.textContent = "返回原稿";
+    let r19b2Fetches = 0;
+    vm.runInNewContext(ackSrc, {
+      window: {
+        ...hConf.window,
+        fetch: async u => {
+          r19b2Fetches += 1;
+          const dv = new URL(u).searchParams.get("draft_values") || "";
+          const payload = JSON.stringify({ status: "matched", checkedValues: dv });
+          return { ok: true, text: async () => `<span data-manual-receipt-check='${payload}'></span>` };
+        },
+        TicketboxManualOriginal: { handoff: async () => "" },
+        TicketboxDraftFiles: { remove: async () => {} },
+      },
+      document: {
+        querySelector: sel => (sel === "[data-manual-draft-ack]" ? ackStaleConfNode : makeResultDoc(staleConflictCheckNode).querySelector(sel)),
+      },
+      URL,
+    });
+    await flush();
+    assert.equal(r19b2Fetches, 1);
+    assert.equal(hConf.window.TicketboxManualDrafts.read(refStaleConf), null);
+    assert.equal(resMark.hidden, false);
+    assert.equal(resHeading.textContent, "这笔记录，已保存");
+    assert.equal(resNotice.hidden, true);
+    assert.equal(resCaption.hidden, true);
+    assert.equal(resRetry.hidden, true);
+    assert.equal(resPrimary.textContent, "完成并返回");
+    assert.equal(resPrimary.href, "/web/confirmed?ledger_id=ldg");
+    assert.equal(resTopbarLabel.textContent, "返回流水");
+    assert.equal(resTopbar.href, "/web/confirmed?ledger_id=ldg");
+
+    // R18-B2 + R21-B1 + R21-B2: Cross-binding draft on /edit and /result (0 requests, retry preserved, unreadable->foreign),
+    // plus empty-draft lock-release on conflict SSR and empty-draft retry on unproven SSR!
+    const refForeign = "6".repeat(32);
+    const oldScope = { ...hConf.scope, clientGeneration: "old_gen" };
+    hConf.window.TicketboxManualDrafts.save(oldScope, refForeign, "submitted", {
+      amount_major: "99.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "旧代际草稿", category: "餐饮", spent_at: "2026-10-08T12:00", note: "敏感旧备注",
+    });
+    let foreignFetches = 0;
+    const foreignOrigHref = "https://ticketbox.test/web/expenses/new#manual-" + refForeign;
+    const foreignAckNode = { getAttribute: () => JSON.stringify({ scope: hConf.scope, clientRef: refForeign }) };
+    const foreignCheckNode = {
+      getAttribute: () => JSON.stringify({
+        status: "unproven",
+        verifyHref: "https://ticketbox.test/web/expenses/new/result",
+        originalHref: foreignOrigHref,
+        returnHref: "/web/confirmed?ledger_id=ldg",
+        returnLabel: "返回流水",
+        checkedValues: "",
+      }),
+    };
+    vm.runInNewContext(ackSrc, {
+      window: {
+        ...hConf.window,
+        fetch: async () => { foreignFetches += 1; throw new Error("must_not_fetch_foreign_draft"); },
+        TicketboxManualOriginal: { handoff: async () => { handoffCalls += 1; return ""; } },
+        TicketboxDraftFiles: { remove: async () => {} },
+      },
+      document: {
+        querySelector: sel => (sel === "[data-manual-draft-ack]" ? foreignAckNode : sel === "[data-manual-receipt-check]" ? foreignCheckNode : { hidden: true }),
+      },
+      URL,
+    });
+    await flush();
+    assert.equal(foreignFetches, 0);
+    assert.equal(handoffCalls, 0);
+    assert.equal(hConf.window.TicketboxManualDrafts.read(refForeign).values.note, "敏感旧备注");
+
+    // R21-B2 (2a): Foreign-binding draft on unproven /result -> clicking "重试核实" keeps 0 fetches, preserves foreign draft,
+    // and keeps "当前草稿尚未核实保存结果" + retry button + "返回原稿" usable!
+    resMark.hidden = true;
+    resHeading.textContent = "当前草稿尚未核实保存结果";
+    resNotice.hidden = false;
+    resNotice.textContent = "当前浏览器草稿尚未完成与首次回执的核对";
+    resCaption.hidden = false;
+    resRetry.hidden = false;
+    resRetry.href = "https://ticketbox.test/web/expenses/new/result";
+    resPrimary.href = foreignOrigHref;
+    resPrimary.textContent = "返回原稿";
+    resTopbar.href = foreignOrigHref;
+    resTopbarLabel.textContent = "返回原稿";
+    retryClickHandler = null;
+    vm.runInNewContext(ackSrc, {
+      window: {
+        ...hConf.window,
+        fetch: async () => { foreignFetches += 1; throw new Error("must_not_fetch_foreign_on_retry"); },
+        TicketboxManualOriginal: { handoff: async () => { handoffCalls += 1; return ""; } },
+        TicketboxDraftFiles: { remove: async () => {} },
+      },
+      document: {
+        querySelector: sel => (
+          sel === "[data-manual-draft-ack]" ? foreignAckNode : makeResultDoc(foreignCheckNode).querySelector(sel)
+        ),
+      },
+      URL,
+    });
+    await flush();
+    retryClickHandler({ preventDefault: () => {} });
+    await flush();
+    assert.equal(foreignFetches, 0);
+    assert.equal(handoffCalls, 0);
+    assert.equal(hConf.window.TicketboxManualDrafts.read(refForeign).values.note, "敏感旧备注");
+    assert.equal(resMark.hidden, true);
+    assert.equal(resHeading.textContent, "当前草稿尚未核实保存结果");
+    assert.equal(resRetry.hidden, false);
+    assert.equal(resPrimary.textContent, "返回原稿");
+    assert.equal(resTopbarLabel.textContent, "返回原稿");
+    assert.ok(resNotice.textContent.includes("其他账号、账本或数据版本"));
+
+    // R21-B2 (2b): Initial storage read throws ("unreadable" -> "正在核实"), then recovers inside lock to reveal foreign draft:
+    let throwFirstRead = true;
+    const origGetItem = hConf.window.localStorage.getItem.bind(hConf.window.localStorage);
+    hConf.window.localStorage.getItem = k => {
+      if (throwFirstRead) {
+        throwFirstRead = false;
+        throw new Error("transient_storage_lock");
+      }
+      return origGetItem(k);
+    };
+    try {
+      resMark.hidden = true;
+      resHeading.textContent = "当前草稿尚未核实保存结果";
+      resNotice.hidden = false;
+      resNotice.textContent = "当前浏览器草稿尚未完成与首次回执的核对";
+      resCaption.hidden = false;
+      resRetry.hidden = false;
+      resPrimary.href = foreignOrigHref;
+      resPrimary.textContent = "返回原稿";
+      resTopbar.href = foreignOrigHref;
+      resTopbarLabel.textContent = "返回原稿";
+      vm.runInNewContext(ackSrc, {
+        window: {
+          ...hConf.window,
+          fetch: async () => { foreignFetches += 1; throw new Error("must_not_fetch_recovered_foreign"); },
+          TicketboxManualOriginal: { handoff: async () => { handoffCalls += 1; return ""; } },
+          TicketboxDraftFiles: { remove: async () => {} },
+        },
+        document: {
+          querySelector: sel => (
+            sel === "[data-manual-draft-ack]" ? foreignAckNode : makeResultDoc(foreignCheckNode).querySelector(sel)
+          ),
+        },
+        URL,
+      });
+      await flush();
+      assert.equal(foreignFetches, 0);
+      assert.equal(resMark.hidden, true);
+      assert.equal(resHeading.textContent, "当前草稿尚未核实保存结果");
+      assert.equal(resRetry.hidden, false);
+      assert.equal(resPrimary.textContent, "返回原稿");
+      assert.equal(hConf.window.TicketboxManualDrafts.read(refForeign).values.note, "敏感旧备注");
+    } finally {
+      hConf.window.localStorage.getItem = origGetItem;
+    }
+
+    // R21-B1 (1a & 1b): Empty local draft MUST NOT turn SSR conflict (after contended lock release) or SSR unproven
+    // (after clicking "重试核实") into "这笔记录，已保存"!
+    const refEmpty = "5".repeat(32);
+    const emptyOrigHref = "https://ticketbox.test/web/expenses/new#manual-" + refEmpty;
+    const emptyAckNode = { getAttribute: () => JSON.stringify({ scope: hConf.scope, clientRef: refEmpty }) };
+    const emptyConflictCheckNode = {
+      getAttribute: () => JSON.stringify({
+        status: "conflict",
+        checkedValues: JSON.stringify({ amount_major: "22.00" }),
+        verifyHref: "https://ticketbox.test/web/expenses/new/result",
+        originalHref: emptyOrigHref,
+        returnHref: "/web/confirmed?ledger_id=ldg",
+        returnLabel: "返回流水",
+      }),
+    };
+    resMark.hidden = true;
+    resHeading.textContent = "这份草稿与已保存回执不一致，尚未保存";
+    resNotice.hidden = false;
+    resCaption.hidden = false;
+    resRetry.hidden = true;
+    resPrimary.href = emptyOrigHref;
+    resPrimary.textContent = "返回原稿";
+    resTopbar.href = emptyOrigHref;
+    resTopbarLabel.textContent = "返回原稿";
+    let emptyConflictFetches = 0;
+    let releaseEmptyLock = null;
+    vm.runInNewContext(ackSrc, {
+      window: {
+        ...hConf.window,
+        navigator: {
+          locks: {
+            request: (_k, optsOrCb, maybeCb) => {
+              if (typeof optsOrCb === "object" && optsOrCb && optsOrCb.ifAvailable && !releaseEmptyLock) {
+                return Promise.resolve().then(() => maybeCb(null));
+              }
+              const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
+              return new Promise(r => { releaseEmptyLock = () => Promise.resolve().then(() => cb({})).then(r); });
+            },
+          },
+        },
+        fetch: async () => { emptyConflictFetches += 1; throw new Error("must_not_fetch_empty_conflict"); },
+        TicketboxManualOriginal: { handoff: async () => "" },
+        TicketboxDraftFiles: { remove: async () => {} },
+      },
+      document: {
+        querySelector: sel => (
+          sel === "[data-manual-draft-ack]" ? emptyAckNode : makeResultDoc(emptyConflictCheckNode).querySelector(sel)
+        ),
+      },
+      URL,
+    });
+    await flush();
+    assert.equal(resHeading.textContent, "正在核实当前草稿保存结果");
+    releaseEmptyLock();
+    await flush();
+    assert.equal(emptyConflictFetches, 0);
+    assert.equal(resMark.hidden, true);
+    assert.equal(resHeading.textContent, "这份草稿与已保存回执不一致，尚未保存");
+    assert.equal(resRetry.hidden, true);
+    assert.equal(resPrimary.textContent, "返回原稿");
+
+    const emptyUnprovenCheckNode = {
+      getAttribute: () => JSON.stringify({
+        status: "unproven",
+        checkedValues: "",
+        verifyHref: "https://ticketbox.test/web/expenses/new/result",
+        originalHref: emptyOrigHref,
+        returnHref: "/web/confirmed?ledger_id=ldg",
+        returnLabel: "返回流水",
+      }),
+    };
+    resMark.hidden = true;
+    resHeading.textContent = "当前草稿尚未核实保存结果";
+    resNotice.hidden = false;
+    resCaption.hidden = false;
+    resRetry.hidden = false;
+    resPrimary.href = emptyOrigHref;
+    resPrimary.textContent = "返回原稿";
+    resTopbar.href = emptyOrigHref;
+    resTopbarLabel.textContent = "返回原稿";
+    retryClickHandler = null;
+    vm.runInNewContext(ackSrc, {
+      window: {
+        ...hConf.window,
+        fetch: async () => { emptyConflictFetches += 1; throw new Error("must_not_fetch_empty_unproven"); },
+        TicketboxManualOriginal: { handoff: async () => "" },
+        TicketboxDraftFiles: { remove: async () => {} },
+      },
+      document: {
+        querySelector: sel => (
+          sel === "[data-manual-draft-ack]" ? emptyAckNode : makeResultDoc(emptyUnprovenCheckNode).querySelector(sel)
+        ),
+      },
+      URL,
+    });
+    await flush();
+    retryClickHandler({ preventDefault: () => {} });
+    await flush();
+    assert.equal(emptyConflictFetches, 0);
+    assert.equal(resMark.hidden, true);
+    assert.equal(resHeading.textContent, "当前草稿尚未核实保存结果");
+    assert.equal(resRetry.hidden, false);
+    assert.equal(resPrimary.textContent, "返回原稿");
+
+    // R22-B1: Concurrent retirement of matching draft A during lock wait + first check hits 503 ->
+    // clicking "重试核实" after service recovers MUST re-query A (1 -> 2), show "这笔记录，已保存", and keep draft null!
+    {
+      const refConcurRetire = "4".repeat(32);
+      const acctAVals = {
+        ...hConf.window.TicketboxManualDrafts.read(refDiffAcct).values,
+        funding_json: JSON.stringify([{ component_id: "c1", account_public_id: "acc_a", account_row_version: 1 }]),
+      };
+      const staleBValsRaw = JSON.stringify(hConf.window.TicketboxManualDrafts.read(refDiffAcct).values);
+      hConf.window.TicketboxManualDrafts.save(hConf.scope, refConcurRetire, "submitted", acctAVals);
+      const concurAckNode = { getAttribute: () => JSON.stringify({ scope: hConf.scope, clientRef: refConcurRetire }) };
+      const concurOrigHref = "https://ticketbox.test/web/expenses/new#manual-" + refConcurRetire;
+      const concurStaleBCheckNode = {
+        getAttribute: () => JSON.stringify({
+          status: "conflict",
+          checkedValues: staleBValsRaw,
+          verifyHref: "https://ticketbox.test/web/expenses/new/result",
+          originalHref: concurOrigHref,
+          returnHref: "/web/confirmed?ledger_id=ldg",
+          returnLabel: "返回流水",
+        }),
+      };
+      resMark.hidden = true;
+      resHeading.textContent = "这份草稿与已保存回执不一致，尚未保存";
+      resNotice.hidden = false;
+      resCaption.hidden = false;
+      resRetry.hidden = true;
+      resPrimary.href = concurOrigHref;
+      resPrimary.textContent = "返回原稿";
+      resTopbar.href = concurOrigHref;
+      resTopbarLabel.textContent = "返回原稿";
+      retryClickHandler = null;
+      let releaseRetireLock = null;
+      let aVerifyFetches = 0;
+      let transient503 = true;
+      vm.runInNewContext(ackSrc, {
+        window: {
+          ...hConf.window,
+          navigator: {
+            locks: {
+              request: (_k, optsOrCb, maybeCb) => {
+                if (typeof optsOrCb === "object" && optsOrCb && optsOrCb.ifAvailable && !releaseRetireLock) {
+                  return Promise.resolve().then(() => maybeCb(null));
+                }
+                const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
+                if (!releaseRetireLock) {
+                  return new Promise(r => {
+                    releaseRetireLock = () => {
+                      hConf.window.localStorage.removeItem(hConf.window.TicketboxManualDrafts.key(refConcurRetire));
+                      Promise.resolve().then(() => cb({})).then(r);
+                    };
+                  });
+                }
+                return Promise.resolve().then(() => cb({}));
+              },
+            },
+          },
+          fetch: async u => {
+            aVerifyFetches += 1;
+            const dv = new URL(u).searchParams.get("draft_values") || "";
+            assert.equal(dv, JSON.stringify(acctAVals));
+            if (transient503) return { ok: false, status: 503, text: async () => "unavailable" };
+            const payload = JSON.stringify({ status: "matched", checkedValues: dv });
+            return { ok: true, text: async () => `<span data-manual-receipt-check='${payload}'></span>` };
+          },
+          TicketboxManualOriginal: { handoff: async () => "" },
+          TicketboxDraftFiles: { remove: async () => {} },
+        },
+        document: {
+          querySelector: sel => (
+            sel === "[data-manual-draft-ack]" ? concurAckNode : makeResultDoc(concurStaleBCheckNode).querySelector(sel)
+          ),
+        },
+        URL,
+      });
+      await flush();
+      assert.equal(resHeading.textContent, "正在核实当前草稿保存结果");
+      releaseRetireLock();
+      await flush();
+      assert.equal(aVerifyFetches, 1);
+      assert.equal(hConf.window.TicketboxManualDrafts.read(refConcurRetire), null);
+      assert.equal(resHeading.textContent, "当前草稿尚未核实保存结果");
+      assert.equal(resRetry.hidden, false);
+      assert.ok(resNotice.textContent.includes("另一标签页已收起本地草稿"));
+      assert.ok(!resNotice.textContent.includes("原输入仍保留在此浏览器"));
+      assert.equal(resPrimary.textContent, "返回流水");
+      assert.equal(resPrimary.href, "/web/confirmed?ledger_id=ldg");
+      assert.equal(resTopbarLabel.textContent, "返回流水");
+      assert.equal(resTopbar.href, "/web/confirmed?ledger_id=ldg");
+
+      transient503 = false;
+      retryClickHandler({ preventDefault: () => {} });
+      await flush();
+      assert.equal(aVerifyFetches, 2);
+      assert.equal(hConf.window.TicketboxManualDrafts.read(refConcurRetire), null);
+      assert.equal(resMark.hidden, false);
+      assert.equal(resHeading.textContent, "这笔记录，已保存");
+      assert.equal(resNotice.hidden, true);
+      assert.equal(resCaption.hidden, true);
+      assert.equal(resRetry.hidden, true);
+      assert.equal(resPrimary.textContent, "完成并返回");
+      assert.equal(resPrimary.href, "/web/confirmed?ledger_id=ldg");
+      assert.equal(resTopbarLabel.textContent, "返回流水");
+      assert.equal(resTopbar.href, "/web/confirmed?ledger_id=ldg");
+    }
+
+    // R24-A-B1: Long 8,000-Chinese-character note (> 72KB URL-encoded) keeps GET hrefs < 4096 chars
+    // and verifies via POST form body (with csrf_token) in BOTH manual-draft-ack.js and manual-entry.js!
+    {
+      const longNote = "长备注核实".repeat(1600);
+      const refLongAck = "3".repeat(32);
+      const longValues = {
+        amount_major: "36.80", currency_code: "CNY", home_currency_code: "CNY",
+        merchant: "长备注茶社", category: "餐饮", spent_at: "2026-10-08T12:00", note: longNote,
+      };
+      hConf.window.TicketboxManualDrafts.save(hConf.scope, refLongAck, "submitted", longValues);
+      const expectedLongSerialized = JSON.stringify(hConf.window.TicketboxManualDrafts.read(refLongAck).values);
+      assert.ok(encodeURIComponent(expectedLongSerialized).length > 65536);
+
+      const longAckNode = { getAttribute: () => JSON.stringify({ scope: hConf.scope, clientRef: refLongAck }) };
+      const longUnprovenCheck = {
+        getAttribute: () => JSON.stringify({
+          status: "unproven", checkedValues: "",
+          verifyHref: "https://ticketbox.test/web/expenses/new/result?ledger_id=ldg",
+          originalHref: "https://ticketbox.test/web/expenses/new?ledger_id=ldg#manual-" + refLongAck,
+          returnHref: "/web/confirmed?ledger_id=ldg",
+          returnLabel: "返回流水",
+        }),
+      };
+      const csrfMetaNode = { getAttribute: k => (k === "content" ? "v1.test-csrf-token" : "") };
+      let ackPostUrl = "";
+      let ackPostInit = null;
+      let failFirstLongAck = true;
+      resMark.hidden = true;
+      resHeading.textContent = "当前草稿尚未核实保存结果";
+      resNotice.hidden = false;
+      resCaption.hidden = false;
+      resRetry.hidden = false;
+      resRetry.href = "";
+      retryClickHandler = null;
+      vm.runInNewContext(ackSrc, {
+        window: {
+          ...hConf.window,
+          fetch: async (u, init) => {
+            ackPostUrl = String(u);
+            ackPostInit = init;
+            if (failFirstLongAck) return { ok: false, status: 503, text: async () => "busy" };
+            const parsed = new URL("https://x.invalid/?" + init.body).searchParams;
+            assert.equal(parsed.get("client_ref"), refLongAck);
+            assert.equal(parsed.get("csrf_token"), "v1.test-csrf-token");
+            const dv = parsed.get("draft_values") || "";
+            const payload = JSON.stringify({ status: "matched", checkedValues: dv });
+            return { ok: true, text: async () => `<span data-manual-receipt-check='${payload}'></span>` };
+          },
+          TicketboxManualOriginal: { handoff: async () => "" },
+          TicketboxDraftFiles: { remove: async () => {} },
+        },
+        document: {
+          querySelector: sel => (
+            sel === 'meta[name="csrf-token"]' ? csrfMetaNode :
+            sel === "[data-manual-draft-ack]" ? longAckNode :
+            makeResultDoc(longUnprovenCheck).querySelector(sel)
+          ),
+        },
+        URL,
+      });
+      await flush();
+      assert.ok(ackPostUrl.length < 4096 && !ackPostUrl.includes("draft_values="));
+      assert.equal(ackPostInit.method, "POST");
+      assert.ok(resRetry.href.length < 4096 && !resRetry.href.includes("draft_values="));
+      assert.notEqual(hConf.window.TicketboxManualDrafts.read(refLongAck), null);
+
+      failFirstLongAck = false;
+      retryClickHandler({ preventDefault: () => {} });
+      await flush();
+      assert.equal(hConf.window.TicketboxManualDrafts.read(refLongAck), null);
+      assert.equal(resHeading.textContent, "这笔记录，已保存");
+
+      // Also verify manual-entry.js resultLookupHref (< 4096) + POST reconcileSubmittedDraft:
+      const refLongEntry = "2".repeat(32);
+      const hLong = makeManualHarness({ skipAutoMount: true });
+      hLong.elements.csrf_token = { name: "csrf_token", value: "v1.entry-csrf", tagName: "INPUT" };
+      let entryReqUrl = "";
+      let entryReqInit = null;
+      hLong.window.fetch = async (u, init) => {
+        entryReqUrl = String(u);
+        entryReqInit = init;
+        const parsed = new URL("https://x.invalid/?" + init.body).searchParams;
+        const dv = parsed.get("draft_values") || "";
+        return {
+          ok: true,
+          text: async () => `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refLongEntry, scope: hLong.scope })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: dv })}'><strong class="money-value">36.80</strong></div>`,
+        };
+      };
+      hLong.window.TicketboxManualDrafts.save(hLong.scope, refLongEntry, "submitted", longValues);
+      hLong.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refLongEntry;
+      hLong.window.location.hash = "#manual-" + refLongEntry;
+      const resultAnchor = hLong.form.querySelector("[data-manual-result]");
+      vm.runInNewContext(manualSrc, {
+        window: hLong.window,
+        document: {
+          querySelector: sel => (
+            sel === 'meta[name="csrf-token"]' ? null :
+            sel.includes("scope") ? hLong.form :
+            sel.includes("actions") ? hLong.actions :
+            sel.includes("saved-banner") ? hLong.savedBanner :
+            sel.includes("manual-error") ? hLong.errorBox : hLong.shelf
+          ),
+          createElement: () => ({ textContent: "", dataset: {}, append() {}, setAttribute() {}, closest: () => null }),
+        },
+        URL,
+        CustomEvent: class { constructor(t) { this.type = t; } },
+      });
+      await flush();
+      assert.ok(resultAnchor.href.length < 4096 && !resultAnchor.href.includes("draft_values="));
+      assert.ok(entryReqUrl.length < 4096 && !entryReqUrl.includes("draft_values="));
+      assert.equal(entryReqInit.method, "POST");
+      assert.ok(entryReqInit.body.includes("csrf_token=v1.entry-csrf"));
+      assert.equal(hLong.window.TicketboxManualDrafts.read(refLongEntry), null);
+      assert.equal(hLong.savedBanner.hidden, false);
+
+      // R25-A2: 440 and 512 multi-byte chars in return_query (short note = "") still keep ALL GET links <= 4096
+      // and reconcile via POST body with full unmodified draft_values!
+      for (const qLen of [440, 512]) {
+        const refLongOrigin = (qLen === 440 ? "1" : "0").repeat(32);
+        const originHeavyValues = {
+          amount_major: "19.80", currency_code: "CNY", home_currency_code: "CNY",
+          merchant: "长上下文店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+          return_to: "confirmed", return_query: "茶".repeat(qLen),
+        };
+        const hOrig = makeManualHarness({ skipAutoMount: true });
+        hOrig.elements.csrf_token = { name: "csrf_token", value: "v1.orig-csrf", tagName: "INPUT" };
+        let origPostUrl = "";
+        let origPostInit = null;
+        hOrig.window.fetch = async (u, init) => {
+          origPostUrl = String(u);
+          origPostInit = init;
+          const parsed = new URL("https://x.invalid/?" + init.body).searchParams;
+          const dv = parsed.get("draft_values") || "";
+          return {
+            ok: true,
+            text: async () => `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refLongOrigin, scope: hOrig.scope })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: dv })}'><strong class="money-value">19.80</strong></div>`,
+          };
+        };
+        hOrig.window.TicketboxManualDrafts.save(hOrig.scope, refLongOrigin, "submitted", originHeavyValues);
+        hOrig.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refLongOrigin;
+        hOrig.window.location.hash = "#manual-" + refLongOrigin;
+        const origResultAnchor = hOrig.form.querySelector("[data-manual-result]");
+        vm.runInNewContext(manualSrc, {
+          window: hOrig.window,
+          document: {
+            querySelector: sel => (
+              sel === 'meta[name="csrf-token"]' ? null :
+              sel.includes("scope") ? hOrig.form :
+              sel.includes("actions") ? hOrig.actions :
+              sel.includes("saved-banner") ? hOrig.savedBanner :
+              sel.includes("manual-error") ? hOrig.errorBox : hOrig.shelf
+            ),
+            createElement: () => ({ textContent: "", dataset: {}, append() {}, setAttribute() {}, closest: () => null }),
+          },
+          URL,
+          CustomEvent: class { constructor(t) { this.type = t; } },
+        });
+        await flush();
+        assert.ok(origResultAnchor.href.length <= 4096 && !origResultAnchor.href.includes("draft_values="));
+        assert.ok(origPostUrl.length <= 4096 && !origPostUrl.includes("draft_values="));
+        assert.equal(origPostInit.method, "POST");
+        assert.equal(hOrig.window.TicketboxManualDrafts.read(refLongOrigin), null);
+      }
+
+      // R25-EG1: Snapshot-less /result reload after original attachment handoff (manual draft retired, attachment task present):
+      const refHandedOff = "f".repeat(32);
+      const handedAckNode = { getAttribute: () => JSON.stringify({ scope: hConf.scope, clientRef: refHandedOff }) };
+      const handedCheckNode = {
+        getAttribute: () => JSON.stringify({
+          status: "unproven", checkedValues: "",
+          verifyHref: "https://ticketbox.test/web/expenses/new/result?ledger_id=ldg&return_query=" + encodeURIComponent("茶".repeat(512)),
+          originalHref: "https://ticketbox.test/web/expenses/new?ledger_id=ldg#manual-" + refHandedOff,
+          returnHref: "/web/confirmed?ledger_id=ldg",
+          returnLabel: "返回流水",
+        }),
+      };
+      const continueOriginalLink = { hidden: true, href: "" };
+      let handedOffCalls = 0;
+      resMark.hidden = true;
+      resHeading.textContent = "当前草稿尚未核实保存结果";
+      vm.runInNewContext(ackSrc, {
+        window: {
+          ...hConf.window,
+          TicketboxAttachmentDrafts: { store: { read: r => (r === refHandedOff ? { scope: hConf.scope } : null) } },
+          TicketboxManualOriginal: { handoff: async () => { handedOffCalls += 1; return "/web/expenses/42/original#attachment-" + refHandedOff; } },
+          TicketboxDraftFiles: { remove: async () => {} },
+        },
+        document: {
+          querySelector: sel => (
+            sel === "[data-manual-draft-ack]" ? handedAckNode :
+            sel === "[data-manual-original-continue]" ? continueOriginalLink :
+            makeResultDoc(handedCheckNode).querySelector(sel)
+          ),
+        },
+        URL,
+      });
+      await flush();
+      assert.equal(handedOffCalls, 1);
+      assert.equal(resHeading.textContent, "这笔记录，已保存");
+      assert.equal(continueOriginalLink.hidden, false);
+
+      // R26-N1: Concurrent retirement notice dynamically uses check.returnLabel (e.g., "返回待确认"):
+      const refPendingRetire = "e".repeat(32);
+      hConf.window.TicketboxManualDrafts.save(hConf.scope, refPendingRetire, "submitted", {
+        amount_major: "15.00", currency_code: "CNY", home_currency_code: "CNY",
+        merchant: "待确认返回店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+      });
+      let pendingLockCalls = 0;
+      const pendingRetireWindow = {
+        ...hConf.window,
+        navigator: {
+          locks: {
+            request: (_name, optsOrCb, maybeCb) => {
+              const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
+              pendingLockCalls += 1;
+              if (pendingLockCalls === 1) {
+                hConf.window.TicketboxManualDrafts.acknowledge({ scope: hConf.scope, clientRef: refPendingRetire });
+              }
+              return Promise.resolve().then(() => cb({}));
+            },
+          },
+        },
+        fetch: async () => ({ ok: false, status: 503, text: async () => "" }),
+      };
+      const pendingRetireCheck = {
+        getAttribute: () => JSON.stringify({
+          status: "unproven", checkedValues: "",
+          verifyHref: "https://ticketbox.test/web/expenses/new/result?ledger_id=ldg&return_to=pending",
+          originalHref: "https://ticketbox.test/web/expenses/new?ledger_id=ldg#manual-" + refPendingRetire,
+          returnHref: "/web/pending?ledger_id=ldg",
+          returnLabel: "返回待确认",
+        }),
+      };
+      vm.runInNewContext(ackSrc, {
+        window: pendingRetireWindow,
+        document: {
+          querySelector: sel => (
+            sel === "[data-manual-draft-ack]"
+              ? { getAttribute: () => JSON.stringify({ scope: hConf.scope, clientRef: refPendingRetire }) }
+              : makeResultDoc(pendingRetireCheck).querySelector(sel)
+          ),
+        },
+        URL,
+      });
+      await flush();
+      assert.ok(resNotice.textContent.includes("或返回待确认查看"));
+      assert.equal(resPrimary.textContent, "返回待确认");
+
+      // Auditor B NIT: Valid 64-char tag + 80-char query + 64-char category (~2,030 chars) keeps return_category!
+      const refValidFilters = "d".repeat(32);
+      const hValid = makeManualHarness({ skipAutoMount: true });
+      hValid.window.fetch = async () => ({ ok: false, status: 503, text: async () => "" });
+      hValid.window.TicketboxManualDrafts.save(hValid.scope, refValidFilters, "submitted", {
+        amount_major: "22.00", currency_code: "CNY", home_currency_code: "CNY",
+        merchant: "多筛选保留店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+        return_to: "confirmed", return_month: "2026-10", return_page: "2",
+        return_tag: "标".repeat(64), return_query: "查".repeat(80), return_category: "类".repeat(64),
+      });
+      hValid.window.location.href = "http://127.0.0.1:54321/web/expenses/new#manual-" + refValidFilters;
+      hValid.window.location.origin = "http://127.0.0.1:54321";
+      hValid.window.location.hash = "#manual-" + refValidFilters;
+      const validResultAnchor = hValid.form.querySelector("[data-manual-result]");
+      vm.runInNewContext(manualSrc, {
+        window: hValid.window,
+        document: {
+          querySelector: sel => (
+            sel === 'meta[name="csrf-token"]' ? null :
+            sel.includes("scope") ? hValid.form :
+            sel.includes("actions") ? hValid.actions :
+            sel.includes("saved-banner") ? hValid.savedBanner :
+            sel.includes("manual-error") ? hValid.errorBox : hValid.shelf
+          ),
+          createElement: () => ({ textContent: "", dataset: {}, append() {}, setAttribute() {}, closest: () => null }),
+        },
+        URL,
+        CustomEvent: class { constructor(t) { this.type = t; } },
+      });
+      await flush();
+      assert.ok(validResultAnchor.href.length <= 4096);
+      const validParsed = new URL(validResultAnchor.href);
+      assert.equal(validParsed.searchParams.get("return_tag"), "标".repeat(64));
+      assert.equal(validParsed.searchParams.get("return_query"), "查".repeat(80));
+      assert.equal(validParsed.searchParams.get("return_category"), "类".repeat(64));
+
+      // R26-A2: Pre-upgrade saved draft with original_file + 447 "茶" in return_query (and pre-upgrade transferred task):
+      const staticWebDir = path.dirname(manualEntryPath);
+      const attachmentDraftsSrc = fs.readFileSync(path.join(staticWebDir, "attachment-drafts.js"), "utf8");
+      const manualOriginalSrc = fs.readFileSync(path.join(staticWebDir, "manual-original.js"), "utf8");
+      const blobMap = new Map();
+      const origOrigin = "http://127.0.0.1:54321";
+      const hPre = makeManualHarness({ skipAutoMount: true });
+      hPre.window.location.origin = origOrigin;
+      hPre.window.location.href = origOrigin + "/web/expenses/new/result?ledger_id=ldg";
+      hPre.window.TicketboxDraftFiles = {
+        put: async (key, scopeObj, fileObj) => {
+          const meta = {
+            file_sha256: fileObj.sha, file_name: fileObj.name,
+            file_type: fileObj.type, file_last_modified: fileObj.lastModified,
+          };
+          blobMap.set(key, { scope: { ...scopeObj }, meta, file: fileObj });
+          return meta;
+        },
+        get: async (key, scopeObj, valuesObj, matchFn) => {
+          const entry = blobMap.get(key);
+          if (!entry || !matchFn(entry.scope, scopeObj) || entry.meta.file_sha256 !== valuesObj.file_sha256) {
+            throw Error("missing_blob");
+          }
+          return entry.file;
+        },
+        remove: async key => { blobMap.delete(key); },
+      };
+      vm.runInNewContext(attachmentDraftsSrc, { window: hPre.window, URL, URLSearchParams });
+      vm.runInNewContext(manualOriginalSrc, { window: hPre.window, URL, URLSearchParams });
+
+      const refPreOrig = "a".repeat(32);
+      const sampleSha = "9".repeat(64);
+      const sampleFile = { sha: sampleSha, name: "receipt.jpg", type: "image/jpeg", lastModified: "1700000000" };
+      const fileMetaJson = await hPre.window.TicketboxManualOriginal.retain(hPre.scope, refPreOrig, sampleFile);
+      hPre.window.TicketboxManualDrafts.save(hPre.scope, refPreOrig, "submitted", {
+        amount_major: "66.00", currency_code: "CNY", home_currency_code: "CNY",
+        merchant: "旧稿带原件茶铺", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+        original_file: fileMetaJson,
+        return_to: "confirmed", return_category: "餐饮", return_query: "茶".repeat(447),
+      });
+      const ackOrig = {
+        scope: hPre.scope,
+        clientRef: refPreOrig,
+        originalTarget: { expenseId: 42, rowVersion: 1 },
+      };
+      const continueRel1 = await hPre.window.TicketboxManualOriginal.handoff(ackOrig);
+      const continueAbs1 = new URL(continueRel1, origOrigin).href;
+      assert.ok(continueAbs1.length <= 4096, "continueAbs1 exceeded 4096: " + continueAbs1.length);
+      assert.equal(new URL(continueAbs1).searchParams.get("return_to"), "confirmed");
+      assert.equal(new URL(continueAbs1).searchParams.get("return_category"), "餐饮");
+      assert.equal(new URL(continueAbs1).searchParams.get("return_query"), null);
+      const transferredTask = hPre.window.TicketboxAttachmentDrafts.store.read(refPreOrig);
+      assert.equal(transferredTask.values.file_sha256, sampleSha);
+      assert.ok(transferredTask.values.action.length <= 4096);
+      assert.equal(new URL(transferredTask.values.action).pathname, "/web/expenses/42/original/attach");
+      assert.equal(new URL(transferredTask.values.action).searchParams.get("expected_row_version"), "1");
+
+      // Retire manual draft and handoff again from attachment task:
+      assert.equal(hPre.window.TicketboxManualDrafts.acknowledge(ackOrig), true);
+      await hPre.window.TicketboxDraftFiles.remove(hPre.window.TicketboxManualDrafts.key(refPreOrig));
+      const continueRel2 = await hPre.window.TicketboxManualOriginal.handoff(ackOrig);
+      assert.equal(continueRel2, continueRel1);
+      assert.ok(new URL(continueRel2, origOrigin).href.length <= 4096);
+
+      // Also verify a pre-upgrade ALREADY-transferred attachment task whose stored action had 447 "茶":
+      const legacyBloatedAction = new URL(transferredTask.values.action);
+      legacyBloatedAction.searchParams.set("return_query", "茶".repeat(447));
+      assert.ok(legacyBloatedAction.href.length > 4096);
+      hPre.window.TicketboxAttachmentDrafts.store.save(hPre.scope, refPreOrig, "editing", {
+        ...transferredTask.values,
+        action: legacyBloatedAction.href,
+      });
+      const continueRel3 = await hPre.window.TicketboxManualOriginal.handoff(ackOrig);
+      const continueAbs3 = new URL(continueRel3, origOrigin).href;
+      assert.ok(continueAbs3.length <= 4096);
+      assert.equal(new URL(continueAbs3).searchParams.get("return_query"), null);
+      const upgradedTask = hPre.window.TicketboxAttachmentDrafts.store.read(refPreOrig);
+      assert.ok(upgradedTask.values.action.length <= 4096);
+      assert.equal(upgradedTask.values.file_sha256, sampleSha);
+      assert.equal(new URL(upgradedTask.values.action).searchParams.get("expected_row_version"), "1");
+
+      // R27-N1 + Batch NIT: Surrogate-pair characters ("𠮷", 1 code point / 2 UTF-16 units) up to 64 code points
+      // and 86 five-digit return_batch_ids (515 chars, URL < 900 <= 4096) stay preserved!
+      const astralTag = "茶".repeat(63) + "𠮷"; // 64 code points, 65 UTF-16 code units
+      const batch342 = Array.from({ length: 342 }, (_, i) => String(10000 + i)).join(","); // 2,051 chars, URL ~2,879 <= 4096
+      const batchTaskUrl = hPre.window.TicketboxAttachmentDrafts.taskPage(
+        origOrigin + "/web/expenses/42/original/attach?ledger_id=ldg&return_to=pending&return_batch_ids=" + encodeURIComponent(batch342)
+      );
+      assert.equal(new URL(batchTaskUrl, origOrigin).searchParams.get("return_batch_ids"), batch342);
+      assert.ok((new URL(batchTaskUrl, origOrigin).href + "#attachment-" + refPreOrig).length <= 4096);
+
+      const astralTaskUrl = hPre.window.TicketboxAttachmentDrafts.taskPage(
+        origOrigin + "/web/expenses/42/original/attach?ledger_id=ldg&return_to=confirmed&return_tag=" + encodeURIComponent(astralTag)
+      );
+      assert.equal(new URL(astralTaskUrl, origOrigin).searchParams.get("return_tag"), astralTag);
+
+      const refAstral = "b".repeat(32);
+      const hAstral = makeManualHarness({ skipAutoMount: true });
+      hAstral.window.fetch = async () => ({ ok: false, status: 503, text: async () => "" });
+      hAstral.window.TicketboxManualDrafts.save(hAstral.scope, refAstral, "submitted", {
+        amount_major: "10.00", currency_code: "CNY", home_currency_code: "CNY",
+        merchant: "扩展汉字店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+        return_to: "confirmed", return_tag: astralTag,
+      });
+      hAstral.window.location.href = origOrigin + "/web/expenses/new#manual-" + refAstral;
+      hAstral.window.location.origin = origOrigin;
+      hAstral.window.location.hash = "#manual-" + refAstral;
+      const astralResultAnchor = hAstral.form.querySelector("[data-manual-result]");
+      vm.runInNewContext(manualSrc, {
+        window: hAstral.window,
+        document: {
+          querySelector: sel => (
+            sel === 'meta[name="csrf-token"]' ? null :
+            sel.includes("scope") ? hAstral.form :
+            sel.includes("actions") ? hAstral.actions :
+            sel.includes("saved-banner") ? hAstral.savedBanner :
+            sel.includes("manual-error") ? hAstral.errorBox : hAstral.shelf
+          ),
+          createElement: () => ({ textContent: "", dataset: {}, append() {}, setAttribute() {}, closest: () => null }),
+        },
+        URL,
+        CustomEvent: class { constructor(t) { this.type = t; } },
+      });
+      await flush();
+      assert.equal(new URL(astralResultAnchor.href).searchParams.get("return_tag"), astralTag);
+    }
+
+    // Reset refDiffAcct back to unmarked submitted so manual-entry.js auto-reconcile is also verified:
+    const rawRestoredB = JSON.parse(hConf.window.localStorage.getItem(hConf.window.TicketboxManualDrafts.key(refDiffAcct)));
+    delete rawRestoredB.serverResult;
+    rawRestoredB.phase = "submitted";
+    hConf.window.localStorage.setItem(hConf.window.TicketboxManualDrafts.key(refDiffAcct), JSON.stringify(rawRestoredB));
+
+    // Reconcile on manual-entry.js requires exact checkedValues for conflict too (missing checkedValues -> unproven):
+    hConf.window.location.hash = "#manual-" + refDiffAcct;
+    hConf.window.listeners.hashchange();
+    await flush();
+    hConf.state.resolveBody(
+      `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refDiffAcct, scope: hConf.scope })}' data-manual-receipt-check='${JSON.stringify({ status: "conflict" })}'></div>`
+    );
+    await flush();
+    assert.equal(hConf.window.TicketboxManualDrafts.read(refDiffAcct).serverResult, undefined);
+
+    hConf.window.location.hash = "#manual-" + hConf.refA;
+    hConf.window.listeners.hashchange();
+    await flush();
+    hConf.window.location.hash = "#manual-" + refDiffAcct;
+    hConf.window.listeners.hashchange();
+    await flush();
+    const expectedBSerialized = JSON.stringify(hConf.window.TicketboxManualDrafts.read(refDiffAcct).values);
+    hConf.state.resolveBody(
+      `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refDiffAcct, scope: hConf.scope })}' data-manual-receipt-check='${JSON.stringify({ status: "conflict", checkedValues: expectedBSerialized })}'></div>`
+    );
+    await flush();
+    assert.equal(hConf.window.TicketboxManualDrafts.read(refDiffAcct).serverResult, "conflict");
+    assert.equal(JSON.parse(hConf.window.TicketboxManualDrafts.read(refDiffAcct).values.funding_json)[0].account_public_id, "acc_b");
+
+    // R17-B2 + R17-N1 + R19-B1: Non-conflict blocked draft reopens as submitted, preserves draft when checkedValues is
+    // missing, empty, or mismatched, and ONLY retires + populates detail link when checkedValues === expectedSerialized!
+    const refTransient = "8".repeat(32);
+    hConf.window.TicketboxManualDrafts.save(hConf.scope, refTransient, "blocked", {
+      amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "茶馆", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+    });
+    const expectedTransientSerialized = JSON.stringify(hConf.window.TicketboxManualDrafts.read(refTransient).values);
+    for (const incompleteCheck of [
+      { status: "matched" },
+      { status: "matched", checkedValues: "" },
+      { status: "matched", checkedValues: JSON.stringify({ amount_major: "999.00" }) },
+    ]) {
+      hConf.window.location.hash = "#manual-" + hConf.refA;
+      hConf.window.listeners.hashchange();
+      await flush();
+      const callsBefore = hConf.state.fetchCalls;
+      hConf.window.location.hash = "#manual-" + refTransient;
+      hConf.window.listeners.hashchange();
+      await flush();
+      assert.equal(hConf.state.fetchCalls, callsBefore + 1);
+      hConf.state.resolveBody(
+        `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refTransient, scope: hConf.scope })}' data-manual-receipt-check='${JSON.stringify(incompleteCheck)}'><strong class="money-value">18.50</strong></div>`
+      );
+      await flush();
+      assert.notEqual(hConf.window.TicketboxManualDrafts.read(refTransient), null);
+      assert.equal(hConf.savedBanner.hidden, true);
+    }
+
+    hConf.window.location.hash = "#manual-" + hConf.refA;
+    hConf.window.listeners.hashchange();
+    await flush();
+    const callsBeforeExact = hConf.state.fetchCalls;
+    hConf.window.location.hash = "#manual-" + refTransient;
+    hConf.window.listeners.hashchange();
+    await flush();
+    assert.equal(hConf.state.fetchCalls, callsBeforeExact + 1);
+    hConf.state.resolveBody(
+      `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refTransient, scope: hConf.scope })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: expectedTransientSerialized })}'><strong class="money-value">18.50</strong><a class="product-entry" href="/web/expenses/77/edit?ledger_id=ldg">查看当前账单</a></div>`
+    );
+    await flush();
+    assert.equal(hConf.window.TicketboxManualDrafts.read(refTransient), null);
+    assert.equal(hConf.savedBanner.hidden, false);
+    assert.equal(hConf.savedBanner.querySelector("[data-manual-saved-link]").hidden, false);
+    assert.equal(hConf.savedBanner.querySelector("[data-manual-saved-link]").href, "/web/expenses/77/edit?ledger_id=ldg");
+  }
+
+  await verifyRound11CategoryInvariants();
+  await verifyConflictedDraftNeverAutoDeletes();
+})().catch(err => {
+  console.error(err);
+  process.exitCode = 1;
+});

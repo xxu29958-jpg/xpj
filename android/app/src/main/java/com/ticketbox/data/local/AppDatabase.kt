@@ -10,7 +10,7 @@ import com.ticketbox.domain.model.FxContract
 
 @Database(
     entities = [NotificationSnapshotEntity::class, DebtBillInputEntity::class, FundsInputEntity::class, SavedQueryInputEntity::class, RuleDefinitionInputEntity::class, MerchantCreationInputEntity::class, ExpenseEntity::class, PendingMutationEntity::class, ExpenseOffsetStreamEntity::class, StatsProjectionCacheEntity::class, GoalQueryCacheEntity::class, MonthlyArrangementCacheEntity::class, RepaymentReviewInputEntity::class, ExpenseFactQueryCacheEntity::class, ExpenseFactInputEntity::class],
-    version = 33,
+    version = 34,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -27,6 +27,11 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun repaymentReviewInputDao(): RepaymentReviewInputDao
 
     companion object {
+        internal val Migration33To34 = object : Migration(33, 34) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE expenses ADD COLUMN categoryOneOff INTEGER")
+            }
+        }
         internal val Migration32To33 = object : Migration(32, 33) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("CREATE TABLE IF NOT EXISTS notification_snapshots (slotKey TEXT NOT NULL, deliveryKey TEXT NOT NULL, postTimeMillis INTEGER NOT NULL, cardsJson TEXT NOT NULL, originalId INTEGER NOT NULL, closed INTEGER NOT NULL, PRIMARY KEY(slotKey))")
@@ -686,6 +691,7 @@ abstract class AppDatabase : RoomDatabase() {
                         Migration30To31,
                         Migration31To32,
                         Migration32To33,
+                        Migration33To34,
                     )
                     .build()
                     .also { instance = it }

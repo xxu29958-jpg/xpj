@@ -89,6 +89,11 @@ def test_real_edge_manual_intent_survives_reload_and_unknown_response(tmp_path: 
                 self.reply((_WEB / url.path.removeprefix("/")).read_bytes(), content_type="text/javascript")
             elif url.path == "/probe.js":
                 self.reply((Path(__file__).parent / "fixtures/web_manual_draft_probe.js").read_bytes(), content_type="text/javascript")
+            elif url.path == "/verify":
+                raw_dv = parse_qs(url.query).get("draft_values", [""])[0]
+                matched = bool(raw_dv and json.loads(raw_dv).get("amount_major") == posts[0]["amount_major"][0])
+                chk = html.escape(json.dumps({"status": "matched" if matched else "conflict", "checkedValues": raw_dv}))
+                self.reply(f'<span hidden data-manual-receipt-check="{chk}"></span>'.encode())
             else:
                 self.reply(b"not found", status=404)
 
@@ -100,7 +105,8 @@ def test_real_edge_manual_intent_survives_reload_and_unknown_response(tmp_path: 
                 self.reply(b"<p>synthetic unknown response</p>", status=503)
                 return
             ack = html.escape(json.dumps({"scope": _SCOPE, "clientRef": form["client_ref"][0]}))
-            self.reply((f'<span data-manual-draft-ack="{ack}"></span><p hidden data-manual-draft-ack-status></p>'
+            check = html.escape(json.dumps({"status": "unproven", "verifyHref": "/verify"}))
+            self.reply((f'<span data-manual-draft-ack="{ack}"></span><span hidden data-manual-receipt-check="{check}"></span><p hidden data-manual-draft-ack-status></p>'
                         '<script src="/manual-drafts.js"></script><script data-upload-max-bytes="1048576" src="/manual-draft-files.js"></script>'
                         '<script src="/attachment-drafts.js"></script><script src="/manual-original.js"></script>'
                         '<script src="/manual-draft-ack.js"></script>').encode())

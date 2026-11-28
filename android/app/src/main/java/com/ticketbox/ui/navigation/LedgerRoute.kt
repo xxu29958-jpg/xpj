@@ -83,7 +83,7 @@ internal fun LedgerRoute(
     key(binding) {
         val actions = ledgerScreenActions(ledgerViewModel, navController, shellState, onBack)
         val boundActions = actions.copy(onManualCreate = {
-            if (binding != null && screenFactory.repository.captureDeferredLedgerBinding() == binding) actions.onManualCreate(it)
+            if (binding != null && screenFactory.repository.captureDeferredLedgerBinding() == binding) ledgerViewModel.createManualExpense(it, binding)
         })
         binding?.let { ManualTemplateHost(it, screenFactory.repository::captureDeferredLedgerBinding, shellState.launchAction, state, boundActions) }
         LedgerScreen(

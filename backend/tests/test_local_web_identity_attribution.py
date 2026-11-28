@@ -32,13 +32,16 @@ def installed_web() -> Iterator[_InstalledWeb]:
 def test_real_web_mutation_is_attributed_to_installation_account_and_browser_device(
     installed_web: _InstalledWeb,
 ) -> None:
-    _, csrf_token, cookie_header = _local_confirmation(installed_web)
+    preview, csrf_token, cookie_header = _local_confirmation(installed_web)
+    gen = re.search(r'name="expected_claim_generation" value="([^"]+)"', preview.text)
+    assert gen is not None
     connected = installed_web.browser.post(
         "/web/auth/local",
         data={
             "csrf_token": csrf_token,
             "ledger_id": installed_web.shared_ledger_id,
             "next": "/web/tags",
+            "expected_claim_generation": gen.group(1),
         },
         headers={"Cookie": cookie_header, "Origin": "http://127.0.0.1:8000"},
         follow_redirects=False,
@@ -127,6 +130,8 @@ def test_viewer_connects_and_reads_but_native_web_write_is_denied(
         db.commit()
 
     preview, csrf_token, cookie_header = _local_confirmation(installed_web)
+    gen = re.search(r'name="expected_claim_generation" value="([^"]+)"', preview.text)
+    assert gen is not None
     assert "只读" in preview.text
     connected = installed_web.browser.post(
         "/web/auth/local",
@@ -134,6 +139,7 @@ def test_viewer_connects_and_reads_but_native_web_write_is_denied(
             "csrf_token": csrf_token,
             "ledger_id": installed_web.shared_ledger_id,
             "next": "/web/pending",
+            "expected_claim_generation": gen.group(1),
         },
         headers={"Cookie": cookie_header, "Origin": "http://127.0.0.1:8000"},
         follow_redirects=False,

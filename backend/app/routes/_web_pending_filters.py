@@ -25,8 +25,16 @@ def matches_pending_filter(view: dict, filter_key: str) -> bool:
     return True
 
 
-def review_queue_position(views: list[dict], *, expense_id: int, filter_key: str) -> dict[str, int] | None:
-    ids = [view["id"] for view in views if matches_pending_filter(view, filter_key.strip().lower())]
+def parse_batch_ids_raw(batch_ids_raw: str) -> list[int]:
+    return [int(p) for p in batch_ids_raw.split(",") if p.isascii() and p.isdigit()]
+
+
+def review_queue_position(
+    views: list[dict], *, expense_id: int, filter_key: str, owned_batch_ids: list[int] | None = None
+) -> dict[str, int] | None:
+    ids = owned_batch_ids if owned_batch_ids is not None else [
+        view["id"] for view in views if matches_pending_filter(view, filter_key.strip().lower())
+    ]
     if expense_id not in ids:
         return None
     return {"position": ids.index(expense_id) + 1, "total": len(ids)}

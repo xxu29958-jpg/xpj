@@ -132,11 +132,11 @@ SOFTWARE.
         <div class="service-detail" id="serviceDetail">请稍候</div>
       </div>
       <div class="service-actions">
-        <button class="button button-primary manager-action" id="primaryAction" type="button" data-action="start" onclick="act(this.dataset.action, this)">
+        <button class="button button-primary manager-action" id="primaryAction" type="button" data-action="start">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-play"></use></svg><span>启动</span>
         </button>
-        <button class="button button-icon manager-action" id="restartAction" type="button" title="重启小票夹" aria-label="重启小票夹" onclick="act('restart', this)"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-rotate-cw"></use></svg></button>
-        <button class="button manager-action" id="serviceDiagnosticAction" type="button" hidden onclick="act('export_diagnostics', this)">导出诊断包</button>
+        <button class="button button-icon manager-action" id="restartAction" type="button" title="重启小票夹" aria-label="重启小票夹" data-action="restart"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-rotate-cw"></use></svg></button>
+        <button class="button manager-action" id="serviceDiagnosticAction" type="button" hidden data-action="export_diagnostics">导出诊断包</button>
       </div>
     </section>
 
@@ -150,13 +150,13 @@ SOFTWARE.
         <a class="product-link" id="productHomeLink" href="/web/pending" hidden>打开桌面账本 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-up-right"></use></svg></a>
         <span class="product-actions" id="productPairGroup" hidden>
           <label>设备连接码<input type="text" id="pairingCodeInput" inputmode="numeric" pattern="[0-9]{8}" maxlength="256" placeholder="8 位数字" aria-label="绑定此电脑的 8 位码"></label>
-          <button class="button button-primary" id="pairAction" type="button" onclick="pairProduct()">连接此电脑 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-right"></use></svg></button>
-          <button class="button" id="desktopPairingCodeAction" type="button" disabled onclick="act('open_pairing', this)">获取拥有者绑定码 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-right"></use></svg></button>
+          <button class="button button-primary" id="pairAction" type="button">连接此电脑 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-right"></use></svg></button>
+          <button class="button" id="desktopPairingCodeAction" type="button" disabled data-action="open_pairing">获取拥有者绑定码 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-arrow-right"></use></svg></button>
         </span>
         <span class="product-actions" id="productManageGroup" hidden>
           <select id="ledgerSelect" aria-label="切换账本"></select>
-          <button class="button" id="switchAction" type="button" onclick="switchProductLedger()">切换账本</button>
-          <button class="button" id="unpairAction" type="button" onclick="unpairProduct()">解除绑定</button>
+          <button class="button" id="switchAction" type="button">切换账本</button>
+          <button class="button" id="unpairAction" type="button">解除绑定</button>
         </span>
         <div class="message message-error" id="productError" role="alert">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#manager-icon-circle-alert"></use></svg><span id="productErrorText"></span>
@@ -216,8 +216,8 @@ SOFTWARE.
         <div class="task-title">连接设备</div>
         <div class="task-state" id="connectState">服务正常后可以生成一次性绑定码。</div>
         <div class="task-actions">
-          <button class="button manager-action owner-action" id="androidAction" type="button" disabled onclick="act('open_pairing', this)">设备绑定</button>
-          <button class="button manager-action owner-action" type="button" title="查看已连接设备" onclick="act('open_devices', this)">设备</button>
+          <button class="button manager-action owner-action" id="androidAction" type="button" disabled data-action="open_pairing">设备绑定</button>
+          <button class="button manager-action owner-action" type="button" title="查看已连接设备" data-action="open_devices">设备</button>
         </div>
       </article>
 
@@ -228,7 +228,7 @@ SOFTWARE.
         <div class="task-title">iPhone 上传</div>
         <div class="task-state">管理手机上传入口与快捷指令。</div>
         <div class="task-actions">
-          <button class="button manager-action owner-action" id="iphoneAction" type="button" onclick="act('open_upload_links', this)">iPhone 上传</button>
+          <button class="button manager-action owner-action" id="iphoneAction" type="button" data-action="open_upload_links">iPhone 上传</button>
         </div>
       </article>
 
@@ -239,7 +239,7 @@ SOFTWARE.
         <div class="task-title">数据保护</div>
         <div class="task-state" id="protectState">导出流水或含历史、关系与原件的账本包，留存业务副本。</div>
         <div class="task-actions">
-          <button class="button button-primary owner-action" id="importExportAction" type="button" disabled onclick="openImportExport()">导入与导出</button>
+          <button class="button button-primary owner-action" id="importExportAction" type="button" disabled>导入与导出</button>
         </div>
         <details class="cold-copy-guide" id="coldCopyGuide">
           <summary>停机冷备与恢复边界</summary>
@@ -268,9 +268,9 @@ Start-Service TicketboxBackend</pre>
         <div class="task-title">诊断与体检</div>
         <div class="task-state" id="diagnosticState">导出包不包含令牌、账本内容或原始日志。</div>
         <div class="task-actions">
-          <button class="button manager-action" id="diagnosticExportAction" type="button" onclick="act('export_diagnostics', this)">导出诊断包</button>
-          <button class="button manager-action owner-action" type="button" onclick="act('open_diagnostics', this)">系统体检</button>
-          <button class="button manager-action owner-action" type="button" title="打开小票夹设置" onclick="act('open_settings', this)">设置</button>
+          <button class="button manager-action" id="diagnosticExportAction" type="button" data-action="export_diagnostics">导出诊断包</button>
+          <button class="button manager-action owner-action" type="button" data-action="open_diagnostics">系统体检</button>
+          <button class="button manager-action owner-action" type="button" title="打开小票夹设置" data-action="open_settings">设置</button>
         </div>
       </article>
     </section>

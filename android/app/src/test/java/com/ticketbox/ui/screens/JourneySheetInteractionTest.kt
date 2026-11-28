@@ -82,16 +82,17 @@ class JourneySheetInteractionTest {
         compose.onAllNodes(hasSetTextAction())[1].performTextReplacement("茶馆")
         compose.onNodeWithText("再记一笔").performClick()
         val receipt = com.ticketbox.viewmodel.expense(1, "confirmed", "茶馆")
-        compose.runOnIdle { state.value = state.value.copy(manualCreateResult = receipt.copy(clientRef = "other")) }
+            .copy(category = com.ticketbox.domain.model.DEFAULT_EXPENSE_CATEGORIES.first(), note = null)
+        compose.runOnIdle { state.value = state.value.copy(manualCreateResult = receipt.copy(amountCents = 1200, originalAmountMinor = 1200, clientRef = "other")) }
         amount.assertTextContains("12")
-        compose.runOnIdle { state.value = state.value.copy(manualCreateResult = receipt.copy(clientRef = submissions.single().clientRef)) }
+        compose.runOnIdle { state.value = state.value.copy(manualCreateResult = receipt.copy(amountCents = 1200, originalAmountMinor = 1200, clientRef = submissions.single().clientRef)) }
         compose.onNodeWithText("上一笔已保存，继续记下一笔").assertExists()
         amount.assertIsFocused()
         compose.onAllNodes(hasSetTextAction())[1].assertTextContains("茶馆")
         amount.performTextReplacement("15")
         compose.onNodeWithText("保存").performClick()
         assertNotEquals(submissions.first().clientRef, submissions.last().clientRef)
-        compose.runOnIdle { state.value = state.value.copy(manualCreateResult = receipt.copy(clientRef = submissions.last().clientRef)) }
+        compose.runOnIdle { state.value = state.value.copy(manualCreateResult = receipt.copy(amountCents = 1500, originalAmountMinor = 1500, clientRef = submissions.last().clientRef)) }
         compose.onNodeWithText("手动记一笔").assertDoesNotExist()
         assertEquals(submissions.last().clientRef, chrome.lastManualCreation?.clientRef)
     }

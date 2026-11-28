@@ -54,6 +54,7 @@ data class ExpenseEntity(
     // next sync rewrites the row.
     val categoryRaw: String? = null,
     val category: String,
+    val categoryOneOff: Boolean? = false,
     val note: String?,
     val source: String,
     // Presence of the original receipt image (DTO ``image_path`` non-blank at

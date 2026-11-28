@@ -46,22 +46,56 @@ class DebtBillInputMigrationRoomTest {
         }
         helper.close()
         val db = Room.databaseBuilder(context, AppDatabase::class.java, name)
-            .addMigrations(AppDatabase.Migration31To32, AppDatabase.Migration32To33).build()
+            .addMigrations(AppDatabase.Migration31To32, AppDatabase.Migration32To33, AppDatabase.Migration33To34).build()
         try {
                 db.openHelper.readableDatabase.query("SELECT payload,idempotencyKey,receiptJson,expectedRowVersion FROM pending_mutations").use {
                     assertTrue(it.moveToFirst()); assertEquals(raw, it.getString(0)); assertEquals("old-key", it.getString(1))
                     assertEquals("{\"accepted\":true}", it.getString(2)); assertEquals(0, it.getInt(3))
                 }
-                db.openHelper.readableDatabase.query("SELECT amountCents,rowVersion,thumbnailPath FROM expenses").use {
+                db.openHelper.readableDatabase.query("SELECT amountCents,rowVersion,thumbnailPath,categoryOneOff FROM expenses").use {
                     assertTrue(it.moveToFirst()); assertEquals(1200L, it.getLong(0)); assertEquals(7L, it.getLong(1))
-                    assertEquals(original.absolutePath, it.getString(2))
+                    assertEquals(original.absolutePath, it.getString(2)); assertTrue(it.isNull(3))
                 }
                 db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM debt_bill_inputs").use {
                     assertTrue(it.moveToFirst()); assertEquals(0, it.getInt(0))
                 }
-                assertEquals(33, db.openHelper.readableDatabase.version)
+                assertEquals(34, db.openHelper.readableDatabase.version)
                 assertContentEquals(byteArrayOf(4, 5, 6), original.readBytes())
         } finally { db.close(); context.deleteDatabase(name); original.delete() }
+        verifyUpgrade33To34(context)
+    }
+
+    private fun verifyUpgrade33To34(context: Application) {
+        val name = "migration33-${UUID.randomUUID()}.db"
+        val oldSchema = sequenceOf(File("schemas"), File("app/schemas")).map {
+            File(it, "com.ticketbox.data.local.AppDatabase/33.json") }.first(File::isFile)
+        val schema = JSONObject(oldSchema.readText()).getJSONObject("database")
+        val helper = FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(name).callback(object : SupportSQLiteOpenHelper.Callback(33) {
+                override fun onCreate(db: SupportSQLiteDatabase) = createReleasedSchema(db, schema)
+                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = error("unexpected upgrade")
+            }).build())
+        helper.writableDatabase.execSQL(
+            """INSERT INTO expenses (id,ledgerId,serverId,publicId,amountCents,homeCurrencyCode,originalCurrencyCode,
+                fxStatus,category,source,duplicateStatus,status,createdAt,rowVersion) VALUES
+                (1,'owner',12,'v33-expense',2600,'CNY','CNY','ready','餐饮','手动记账','none','confirmed','2026-10-02',3)"""
+        )
+        helper.close()
+        val db = Room.databaseBuilder(context, AppDatabase::class.java, name)
+            .addMigrations(AppDatabase.Migration33To34).build()
+        try {
+            db.openHelper.readableDatabase.query("SELECT amountCents,rowVersion,category,categoryOneOff FROM expenses").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(2600L, it.getLong(0))
+                assertEquals(3L, it.getLong(1))
+                assertEquals("餐饮", it.getString(2))
+                assertTrue(it.isNull(3))
+            }
+            assertEquals(34, db.openHelper.readableDatabase.version)
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
     }
 
     private fun createReleasedSchema(db: SupportSQLiteDatabase, schema: JSONObject) {

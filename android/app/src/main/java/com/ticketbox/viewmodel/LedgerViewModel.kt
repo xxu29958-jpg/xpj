@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.ticketbox.R
 import com.ticketbox.data.repository.DebtActions
 import com.ticketbox.data.repository.LedgerActions
+import com.ticketbox.data.repository.LogicalSessionBinding
 import com.ticketbox.domain.model.BatchApplyResult
 import com.ticketbox.domain.model.ConfirmedStreamItem
 import com.ticketbox.domain.model.CsvExport
@@ -551,7 +552,7 @@ class LedgerViewModel(
         }
     }
 
-    fun createManualExpense(draft: ExpenseDraft) {
+    fun createManualExpense(draft: ExpenseDraft, expectedBinding: LogicalSessionBinding? = null) {
         if (_uiState.value.creatingManual) return
         viewModelScope.launch {
             if (blockManualCreateIfUnwritable(draft)) return@launch
@@ -574,7 +575,7 @@ class LedgerViewModel(
             }
             // R15b-1：离线乐观行按 VM 确认的账本币种落 home（门已保证非 null）——
             // JPY 安装手记乐观行与同步后权威行同口径。
-            repository.createManualExpense(draft.copy(ledgerHomeCurrency = draft.ledgerHomeCurrency ?: _uiState.value.ledgerCurrency))
+            repository.createManualExpense(draft.copy(ledgerHomeCurrency = draft.ledgerHomeCurrency ?: _uiState.value.ledgerCurrency), expectedBinding)
                 .onSuccess { expense ->
                     val createdMonth = expenseLedgerMonth(expense)
                     val resolvedDefaultMonth = createdMonth != null && resolvingMonth

@@ -73,17 +73,25 @@ internal class ExpenseManualCreation(private val core: ExpenseRepositoryCore) {
             }
     }
 
-    suspend fun createLedgerEntry(draft: ExpenseDraft): Result<Expense> = core.errorHandler.safeCall {
+    suspend fun createLedgerEntry(
+        draft: ExpenseDraft,
+        expectedBinding: LogicalSessionBinding? = null,
+    ): Result<Expense> = core.errorHandler.safeCall {
         require(draft.amountCents != null || draft.originalAmountMinor != null) { "请先填写金额。" }
-        val bound = core.ledgerRequestGuard.bind()
+        val bound = expectedBinding?.let(core.ledgerRequestGuard::bindExact) ?: core.ledgerRequestGuard.bind()
         val ref = draft.clientRef?.takeIf(String::isNotBlank) ?: java.util.UUID.randomUUID().toString()
         admission.withLock {
             bound.requireStillActive()
-            val id = core.expenseDao.localRowIdForClientRef(bound.ledgerId, ref)
-            if (id == null) core.enqueueLocalCreate(bound, draft, ref)
-            else core.withActiveBindingCommit(bound) {
-                core.expenseDao.getConfirmed(bound.ledgerId).single { it.id == id && it.clientRef == ref }.toDomain()
-            }
+            val targetRows = core.offlineMutations.outbox.activeForTarget(
+                bound,
+                expenseLocalTargetId(ref),
+                includeCompleted = true,
+            )
+            val existing = findCreateByClientRef(targetRows, bound.logicalBinding, ref) { core.describeManualCreation(it) }
+            val cached = core.expenseDao.findByClientRef(bound.ledgerId, ref)
+                ?: existing?.acceptedExpenseId?.let { core.expenseDao.findByServerId(bound.ledgerId, it) }
+            if (cached == null && existing == null) core.enqueueLocalCreate(bound, draft, ref)
+            else core.resolveExistingManualCreate(bound, ref, existing, cached)
         }
     }
 
@@ -375,7 +383,8 @@ private suspend fun findCreateByClientRef(
     describe: suspend (OutboxRow) -> ManualExpenseCreationProjection?,
 ): ManualExpenseCreationProjection? = rows.singleOrNull { row ->
     val boundRow = row.bindingOrNull()
-    row.targetId == expenseLocalTargetId(clientRef) &&
+    row.type == PendingMutationType.CreateExpense &&
+        row.targetId == expenseLocalTargetId(clientRef) &&
         boundRow != null &&
         boundRow.serverUrl == binding.serverUrl &&
         boundRow.ledgerId == binding.ledgerId &&
@@ -442,4 +451,38 @@ private fun classifyPeriodOccupant(
     if (active.size > 1) return RecurringPaymentPeriodOccupant.Conflict
     val (stored, projection) = active.singleOrNull() ?: return RecurringPaymentPeriodOccupant.Absent
     return periodOccupant(projection, stored.occurrenceRowVersion) ?: RecurringPaymentPeriodOccupant.Conflict
+}
+
+private suspend fun ExpenseRepositoryCore.resolveExistingManualCreate(
+    bound: BoundLedgerRequest,
+    ref: String,
+    existing: ManualExpenseCreationProjection?,
+    cached: com.ticketbox.data.local.ExpenseEntity?,
+): Expense {
+    if (cached != null) {
+        return withActiveBindingCommit(bound) {
+            cached.copy(clientRef = cached.clientRef ?: ref).toDomain().copy(originalSubmission = existing?.request)
+        }
+    }
+    val acceptedId = existing?.acceptedExpenseId ?: throw RepositoryException(
+        when (existing?.row?.status) {
+            PendingMutationStatus.Conflict -> "原提交发生冲突，本地账单缓存已清空，请先在待同步冲突中处理。"
+            PendingMutationStatus.Failed -> "原提交发送失败，本地账单缓存已清空，请先在待同步队列重试。"
+            else -> "原提交已入队待发送，本地账单缓存已清空，请同步后查看。"
+        },
+    )
+    val dto = try {
+        fetchAuthoritativeExpense(bound, acceptedId)
+    } catch (_: java.io.IOException) {
+        throw RepositoryException("原提交已受理，当前账单待联网回读。")
+    } catch (_: retrofit2.HttpException) {
+        throw RepositoryException("原提交已受理，当前账单待联网回读。")
+    }
+    return withActiveBindingCommit(bound) {
+        val reloaded = expenseDao.findByServerId(bound.ledgerId, acceptedId)
+            ?.also { if (it.clientRef == null) expenseDao.update(it.copy(clientRef = ref)) }
+        (reloaded?.copy(clientRef = ref) ?: dto.toEntity(bound.ledgerId).copy(clientRef = ref))
+            .toDomain()
+            .copy(originalSubmission = existing.request)
+    }
 }

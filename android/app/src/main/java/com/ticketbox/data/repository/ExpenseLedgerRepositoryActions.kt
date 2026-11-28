@@ -86,7 +86,10 @@ internal class ExpenseLedgerRepositoryActions(
         }
     }
 
-    override suspend fun createManualExpense(draft: ExpenseDraft): Result<Expense> = manualCreation.createLedgerEntry(draft)
+    override suspend fun createManualExpense(
+        draft: ExpenseDraft,
+        expectedBinding: LogicalSessionBinding?,
+    ): Result<Expense> = manualCreation.createLedgerEntry(draft, expectedBinding)
 
     override suspend fun applyConfirmedBatch(
         expenses: List<Expense>,

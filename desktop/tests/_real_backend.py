@@ -79,6 +79,15 @@ def _backend_python() -> str:
 def _free_port() -> int:
     import socket
 
+    # Prefer a 4-digit loopback port (matching production default :8000 width = 21 chars)
+    # while ControlServer binds a 5-digit ephemeral port (22 chars), exercising cross-width BFF origin math.
+    for candidate in range(9100, 9999):
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", candidate))
+                return candidate
+            except OSError:
+                continue
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])

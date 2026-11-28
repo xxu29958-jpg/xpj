@@ -16,6 +16,7 @@ from backend_manager.web_download import DOWNLOAD_TIMEOUT_SECONDS, BridgeDownloa
 
 BRIDGE_HEADER = "X-Ticketbox-Desktop-Bridge"
 BRIDGE_VERSION = "v1"
+BRIDGE_ORIGIN_HEADER = "X-Ticketbox-Manager-Origin"
 SESSION_COOKIE = "ticketbox_manager_web"
 ASSET_SESSION_COOKIE = "ticketbox_manager_assets"
 MAX_REQUEST_BYTES = 65 * 1024 * 1024
@@ -187,7 +188,13 @@ def _bridge_response(response: HTTPResponse, download: BridgeDownload | None, me
         download if streaming else None)
 
 
-def _request_headers(context: BridgeContext, backend_host: str, target_path: str, client_headers) -> dict[str, str]:
+def _request_headers(
+    context: BridgeContext,
+    backend_host: str,
+    target_path: str,
+    client_headers,
+    manager_origin: str,
+) -> dict[str, str]:
     backend_origin = context.backend_origin.rstrip("/")
     headers = {name: value for name, value in client_headers.items() if name.casefold() in _CLIENT_HEADER_ALLOWLIST}
     headers.update(
@@ -195,6 +202,7 @@ def _request_headers(context: BridgeContext, backend_host: str, target_path: str
             "Host": backend_host,
             "Authorization": f"Bearer {context.app_token}",
             BRIDGE_HEADER: BRIDGE_VERSION,
+            BRIDGE_ORIGIN_HEADER: manager_origin.rstrip("/"),
             "Origin": backend_origin,
             "Referer": backend_origin + target_path,
             "Sec-Fetch-Site": "same-origin",
@@ -228,7 +236,7 @@ def relay(
         connection.timeout = DOWNLOAD_TIMEOUT_SECONDS
     download = None
     handed_off = False
-    headers = _request_headers(context, backend_host, target.path, client_headers)
+    headers = _request_headers(context, backend_host, target.path, client_headers, manager_origin)
     try:
         connection.request(
             method.upper(),
