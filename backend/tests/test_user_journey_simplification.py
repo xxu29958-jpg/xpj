@@ -1722,13 +1722,21 @@ def _edge_recurring_result_and_single_save_steps(
         'returnHref: a?.getAttribute("href") || "", search: location.search }); })()',
     ))
 
-    # Normal single-save redirect to /web/expenses/<p5>/edit -> wait for draft ack -> click "付款来源":
+    # R34-B2 + R32-A1: Native no-fetch continue hitting transient storage error -> user switches to normal "记下这笔支出" ->
+    # MUST NOT leak after_save=continue; lands on /web/expenses/<p5>/edit -> draft acked -> click "付款来源" opens /funding!
     ref5 = _poll_edge_value(
         cdp, page,
         '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
         'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
         'set("merchant", "第五笔详情页店"); set("currency_code", "CNY"); set("amount_major", "19.00"); set("note", "长备注详情".repeat(1200)); '
-        'const ref = f.elements.client_ref.value; f.requestSubmit(); return ref; })()',
+        'const savedFetch = window.fetch; delete window.fetch; '
+        'const origSetItem = Storage.prototype.setItem; let failOnce = true; '
+        'Storage.prototype.setItem = function (k, v) { if (failOnce) { failOnce = false; throw new DOMException("quota", "QuotaExceededError"); } return origSetItem.call(this, k, v); }; '
+        'f.querySelector("button[data-manual-next-entry]").click(); '
+        'Storage.prototype.setItem = origSetItem; '
+        'const ref = f.elements.client_ref.value; '
+        'f.querySelector("[data-manual-submit]").click(); '
+        'window.fetch = savedFetch; return ref; })()',
     )
     assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
     _poll_edge_value(

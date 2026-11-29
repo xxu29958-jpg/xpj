@@ -37,6 +37,7 @@
   let epoch = 0;
   let retained = false;
   let posting = false;
+  let nativeAfterSaveInput = null;
   const preview = window.TicketboxAttachmentEntry?.originalSelection(form);
   const original = preview && window.TicketboxManualOriginal ? form.querySelector("[data-manual-original]") : null;
   const file = form.querySelector("[data-manual-original-file]");
@@ -359,8 +360,15 @@
     return JSON.stringify(live.values) === expectedSerialized;
   }
 
+  function extractReconciledDetailHref(doc) {
+    const surface = doc.querySelector ? doc.querySelector("[data-manual-result-surface]") : null;
+    if (!surface || typeof surface.querySelector !== "function") return "";
+    const node = surface.querySelector("[data-manual-result-detail]");
+    return node && typeof node.getAttribute === "function" ? (node.getAttribute("href") || "") : "";
+  }
+
   function extractReconciledBannerMeta(doc, fallbackAmount) {
-    const detailHref = doc.querySelector("a.product-entry[href*='/web/expenses/'], .inbox-state-row[href*='/web/expenses/']")?.getAttribute("href") || "";
+    const detailHref = extractReconciledDetailHref(doc);
     const amountLabel = doc.querySelector(".money-value")?.textContent.trim() || fallbackAmount;
     return {detailHref, amountLabel};
   }
@@ -372,20 +380,24 @@
   }
 
   function ensureNativeAfterSaveInput(afterSave) {
-    let field = form.elements.namedItem("after_save");
     if (!afterSave) {
-      if (field && field.tagName === "INPUT") field.disabled = true;
+      if (nativeAfterSaveInput) {
+        nativeAfterSaveInput.disabled = true;
+        nativeAfterSaveInput.value = "";
+        if (typeof nativeAfterSaveInput.remove === "function") nativeAfterSaveInput.remove();
+        nativeAfterSaveInput = null;
+      }
       return;
     }
-    if (!field || field.tagName !== "INPUT") {
+    if (!nativeAfterSaveInput) {
       if (typeof form.appendChild !== "function") return;
-      field = document.createElement("input");
-      field.type = "hidden";
-      field.name = "after_save";
-      form.appendChild(field);
+      nativeAfterSaveInput = document.createElement("input");
+      nativeAfterSaveInput.type = "hidden";
+      nativeAfterSaveInput.name = "after_save";
+      form.appendChild(nativeAfterSaveInput);
     }
-    field.disabled = false;
-    field.value = "continue";
+    nativeAfterSaveInput.disabled = false;
+    nativeAfterSaveInput.value = "continue";
   }
 
   function resetToNextDraft(nextValues, nextRef, nextUrl) {
@@ -926,15 +938,16 @@
   }
 
   function persistSubmittedBeforePost() {
+    const lockedSubmitted = phase === "submitted";
     try {
       persist("submitted", "continue");
       return true;
     } catch (_) {
       posting = false;
-      readOnly(false);
+      readOnly(lockedSubmitted);
       submit.disabled = selectionFailed;
       syncContinueAvailability();
-      notice("草稿尚未保留，这次没有发送。请保留此页，检查浏览器存储后再试。", "storage-error");
+      notice("草稿尚未保留，这次没有发送。请保留此页，检查浏览器存储后再试。", lockedSubmitted ? "submitted" : "storage-error");
       return false;
     }
   }
@@ -1100,8 +1113,8 @@
         return;
       }
       const nativeAfterSave = continueIntent ? "continue" : "";
-      ensureNativeAfterSaveInput(nativeAfterSave);
       persist("submitted", nativeAfterSave);
+      ensureNativeAfterSaveInput(nativeAfterSave);
       phase = "submitted";
       posting = true;
       readOnly(true);
@@ -1111,6 +1124,7 @@
       submit.disabled = true;
       notice("正在保存这笔支出…", "submitting");
     } catch (_) {
+      ensureNativeAfterSaveInput("");
       event.preventDefault();
       notice("提交内容未能保留，这次没有发送。请勿关闭此页，检查浏览器存储后再试。", "storage-error");
     }

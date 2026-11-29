@@ -116,9 +116,18 @@ class FakeManualDOMParser {
           const m = html.match(/class="money-value">([^<]+)</);
           return m ? { textContent: m[1] } : null;
         }
-        if (sel.includes("product-entry") && html.includes("product-entry")) {
-          const m = html.match(/class="product-entry" href="([^"]+)"/);
-          return m ? { getAttribute: () => m[1] } : null;
+        if (sel === "[data-manual-result-surface]" && html.includes("data-manual-result-surface")) {
+          const surfMatch = html.match(/<section[^>]*data-manual-result-surface[^>]*>([\s\S]*?)<\/section>/);
+          const innerHtml = surfMatch ? surfMatch[1] : "";
+          return {
+            querySelector: innerSel => {
+              if (innerSel === "[data-manual-result-detail]") {
+                const dm = innerHtml.match(/data-manual-result-detail[^>]*href="([^"]+)"/);
+                return dm ? { getAttribute: () => dm[1] } : null;
+              }
+              return null;
+            },
+          };
         }
         return null;
       },
@@ -2082,7 +2091,7 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     await flush();
     assert.equal(hConf.state.fetchCalls, callsBeforeExact + 1);
     hConf.state.resolveBody(
-      `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refTransient, scope: hConf.scope })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: expectedTransientSerialized })}'><strong class="money-value">18.50</strong><a class="product-entry" href="/web/expenses/77/edit?ledger_id=ldg">查看当前账单</a></div>`
+      `<a class="product-entry" href="/web/expenses/41/edit?ledger_id=ldg">外侧干扰链接</a><section data-manual-result-surface><div data-manual-draft-ack='${JSON.stringify({ clientRef: refTransient, scope: hConf.scope })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: expectedTransientSerialized })}'><strong class="money-value">18.50</strong><a class="product-entry" data-manual-result-detail href="/web/expenses/77/edit?ledger_id=ldg">查看当前账单</a></div></section>`
     );
     await flush();
     assert.equal(hConf.window.TicketboxManualDrafts.read(refTransient), null);
@@ -2439,11 +2448,145 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(insideDetail.href, "/web/expenses/99/edit?ledger_id=ldg");
   }
 
+  async function verifyRound34StorageAndSurfaceBoundaries() {
+    // R34-B1: Submitted manual retry hitting storage failure keeps financial fields readOnly=true & allows subsequent retry:
+    const hLockRetry = makeManualHarness({ throwOnPersist: true });
+    await flush();
+    const refLock = hLockRetry.elements.client_ref.value;
+    hLockRetry.elements.amount_major.value = "18.50";
+    hLockRetry.window.FormData = class {
+      constructor() { this.map = new Map([["client_ref", refLock]]); }
+      set(k, v) { this.map.set(k, String(v)); }
+      get(k) { return this.map.get(k); }
+    };
+    let lockFetchCount = 0;
+    hLockRetry.window.fetch = async () => {
+      lockFetchCount += 1;
+      throw new TypeError("drop_first_reply");
+    };
+    hLockRetry.form.listeners.submit({ submitter: hLockRetry.continueBtn, preventDefault() {} });
+    await flush();
+    assert.equal(hLockRetry.form.dataset.manualDraftState, "submitted");
+    assert.equal(hLockRetry.elements.amount_major.readOnly, true);
+    hLockRetry.state.allowThrow = true;
+    hLockRetry.form.listeners.submit({ submitter: hLockRetry.submit, preventDefault() {} });
+    await flush();
+    assert.equal(lockFetchCount, 1);
+    assert.equal(hLockRetry.form.dataset.manualDraftState, "submitted");
+    assert.equal(hLockRetry.elements.amount_major.readOnly, true);
+    assert.equal(hLockRetry.submit.disabled, false);
+    assert.equal(hLockRetry.continueBtn.hidden, true);
+
+    // R34-B2: With RadioNodeList semantics (template <button name="after_save"> + appended hidden input),
+    // failed/prior native continue followed by normal "记下这笔支出" leaves ZERO enabled hidden after_save inputs:
+    const hRadio = makeManualHarness({ throwOnPersist: true });
+    await flush();
+    delete hRadio.window.fetch;
+    const attachedHidden = [];
+    const origNamed = hRadio.form.elements.namedItem.bind(hRadio.form.elements);
+    hRadio.form.appendChild = node => {
+      node.remove = () => {
+        const idx = attachedHidden.indexOf(node);
+        if (idx >= 0) attachedHidden.splice(idx, 1);
+      };
+      attachedHidden.push(node);
+    };
+    hRadio.form.elements.namedItem = name => {
+      if (name === "after_save") {
+        const all = [hRadio.continueBtn, ...attachedHidden.filter(n => n.name === "after_save")];
+        return all.length > 1 ? all : all[0];
+      }
+      return origNamed(name);
+    };
+    hRadio.state.allowThrow = true;
+    const failContEv = { submitter: hRadio.continueBtn, preventDefault() { this.prevented = true; } };
+    hRadio.form.listeners.submit(failContEv);
+    assert.equal(failContEv.prevented, true);
+    assert.equal(attachedHidden.filter(n => !n.disabled).length, 0);
+    hRadio.state.allowThrow = false;
+    const okContEv = { submitter: hRadio.continueBtn, preventDefault() { this.prevented = true; } };
+    hRadio.form.listeners.submit(okContEv);
+    assert.equal(attachedHidden.filter(n => n.name === "after_save" && !n.disabled && n.value === "continue").length, 1);
+
+    const hRadio2 = makeManualHarness({});
+    await flush();
+    delete hRadio2.window.fetch;
+    const attached2 = [];
+    const origNamed2 = hRadio2.form.elements.namedItem.bind(hRadio2.form.elements);
+    hRadio2.form.appendChild = node => {
+      node.remove = () => {
+        const idx = attached2.indexOf(node);
+        if (idx >= 0) attached2.splice(idx, 1);
+      };
+      attached2.push(node);
+    };
+    hRadio2.form.elements.namedItem = name => {
+      if (name === "after_save") {
+        const all = [hRadio2.continueBtn, ...attached2.filter(n => n.name === "after_save")];
+        return all.length > 1 ? all : all[0];
+      }
+      return origNamed2(name);
+    };
+    const singleSaveEv = { submitter: hRadio2.submit, preventDefault() { this.prevented = true; } };
+    hRadio2.form.listeners.submit(singleSaveEv);
+    assert.equal(Boolean(singleSaveEv.prevented), false);
+    assert.equal(attached2.filter(n => !n.disabled).length, 0);
+
+    // R34-B3: Matched verification response WITHOUT [data-manual-result-surface] does NOT read outside [data-manual-result-detail]:
+    const refNoSurf = "7".repeat(32);
+    const hNoSurf = makeManualHarness({ skipAutoMount: true });
+    hNoSurf.window.TicketboxManualDrafts.save(hNoSurf.scope, refNoSurf, "submitted", {
+      amount_major: "42.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "缺省容器保护店", category: "餐饮", spent_at: "2026-10-08T15:00", note: "",
+    });
+    const noSurfSerialized = JSON.stringify(hNoSurf.window.TicketboxManualDrafts.read(refNoSurf).values);
+    const preservedInsideDetail = { href: "/web/expenses/42/edit?ledger_id=ldg" };
+    const noSurfPageSurface = {
+      dataset: {},
+      querySelector: sel => (sel === "[data-manual-result-detail]" ? preservedInsideDetail : null),
+    };
+    vm.runInNewContext(ackSrc, {
+      window: {
+        ...hNoSurf.window,
+        DOMParser: class {
+          parseFromString() {
+            const innerCheck = { getAttribute: () => JSON.stringify({ status: "matched", checkedValues: noSurfSerialized, returnHref: "/web/confirmed?ledger_id=ldg" }) };
+            return {
+              querySelector: sel => (
+                sel === "[data-manual-receipt-check]" ? innerCheck :
+                sel === "[data-manual-result-surface]" ? null :
+                sel === "[data-manual-result-detail]" ? { getAttribute: () => "/web/expenses/41/edit?ledger_id=ldg" } : null
+              ),
+            };
+          }
+        },
+        fetch: async () => ({ ok: true, status: 200, text: async () => "<div></div>" }),
+        TicketboxManualOriginal: { handoff: async () => "" },
+        TicketboxDraftFiles: { remove: async () => {} },
+      },
+      document: {
+        querySelector: sel => {
+          if (sel === "[data-manual-draft-ack]") return { getAttribute: () => JSON.stringify({ clientRef: refNoSurf, scope: hNoSurf.scope }), querySelector: () => null };
+          if (sel === "[data-manual-receipt-check]") return { getAttribute: () => JSON.stringify({ status: "unproven", verifyHref: "https://ticketbox.test/web/expenses/new/result?ledger_id=ldg", checkedValues: "" }) };
+          if (sel === "[data-manual-result-surface]") return noSurfPageSurface;
+          if (sel === "[data-manual-result-heading]") return { textContent: "当前草稿尚未核实保存结果" };
+          if (sel === "[data-manual-result-mark]") return { hidden: true };
+          if (sel === "[data-manual-result-primary-action]") return { href: "/web/confirmed", textContent: "返回原稿", classList: { toggle() {} } };
+          return null;
+        },
+      },
+      URL,
+    });
+    await flush();
+    assert.equal(preservedInsideDetail.href, "/web/expenses/42/edit?ledger_id=ldg");
+  }
+
   await verifyRound11CategoryInvariants();
   await verifyConflictedDraftNeverAutoDeletes();
   const reconciledContinueUrl = await verifyRecurringLostAckReconcileParity();
   await verifyRound32FactSurfaceAndReopenParity(reconciledContinueUrl);
   await verifyRound33ManualRetryAndScopedSurfaceParity();
+  await verifyRound34StorageAndSurfaceBoundaries();
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;

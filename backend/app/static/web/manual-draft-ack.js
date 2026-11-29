@@ -260,8 +260,9 @@
 
   function readVerifiedDetailHref(doc) {
     if (!doc || typeof doc.querySelector !== "function") return "";
-    const root = doc.querySelector("[data-manual-result-surface]") || doc;
-    const node = root && typeof root.querySelector === "function" ? root.querySelector("[data-manual-result-detail]") : null;
+    const root = doc.querySelector("[data-manual-result-surface]");
+    if (!root || typeof root.querySelector !== "function") return "";
+    const node = root.querySelector("[data-manual-result-detail]");
     return node && typeof node.getAttribute === "function" ? (node.getAttribute("href") || "") : "";
   }
 
