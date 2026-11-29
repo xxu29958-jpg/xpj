@@ -112,8 +112,10 @@ def _clean_single_save_defaults(
     db: Session, *, selected_id: str, home_currency: str, return_context: ExpenseReturnContext
 ) -> dict[str, str]:
     rec = recurring_commitment_values(db, selected_id, return_context)
+    unspecified = rec.get("currency_unspecified") == "1"
     return {
-        "currency_code": rec.get("currency_code") or home_currency,
+        "currency_code": "" if unspecified else (rec.get("currency_code") or home_currency),
+        "currency_unspecified": "1" if unspecified else "",
         "home_currency_code": home_currency,
         "merchant": rec.get("merchant") or "",
         "category": rec.get("category") or "其他",

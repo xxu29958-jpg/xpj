@@ -178,6 +178,11 @@
     });
   }
 
+  function syncCurrencyConstraints() {
+    const currencyEl = findControl("currency_code");
+    if (currencyEl) currencyEl.required = currencyEl.value === "";
+  }
+
   function syncSpentAtConstraints() {
     const spentInput = findControl("spent_at");
     if (!spentInput) return;
@@ -248,6 +253,7 @@
       if (absent) omitted.add(control.name); else omitted.delete(control.name);
       control.disabled = absent;
     });
+    syncCurrencyConstraints();
     syncSpentAtConstraints();
     if (saved.note) options.open = true;
     const timeDisclosure = form.querySelector("[data-manual-time] .product-disclosure");
@@ -315,8 +321,10 @@
   }
 
   function blockedNoticeMessage(record) {
-    if (isRecheckableMultilineConflict(record) && typeof window.fetch === "function") {
-      return "正在核实这笔草稿的保存结果，原输入与所选原件均保留…";
+    if (isRecheckableMultilineConflict(record)) {
+      return typeof window.fetch === "function"
+        ? "正在核实这笔草稿的保存结果，原输入与所选原件均保留…"
+        : "这笔草稿的保存结果待核实，原输入与所选原件均保留。请先点击“查看保存结果”核实；不会重复创建账单。";
     }
     return record?.serverResult === "conflict"
       ? "这份草稿的提交编号已被另一笔记录使用，原输入仍在。请先核对流水，或另记一笔。"
@@ -337,8 +345,8 @@
     submit.disabled = phase === "blocked" || selecting || selectionFailed;
     submit.textContent = phase === "submitted" ? "继续原提交" : "记下这笔支出";
     syncContinueAvailability();
-    const recheckingConflict = phase === "blocked" && isRecheckableMultilineConflict(record) && typeof window.fetch === "function";
-    actions.hidden = phase === "editing" || recheckingConflict;
+    const deferConflictActions = phase === "blocked" && isRecheckableMultilineConflict(record);
+    actions.hidden = phase === "editing" || deferConflictActions;
     if (phase === "submitted") {
       notice("还未确认保存结果。可以先查看结果；继续提交仍是原来这一笔。", "submitted");
     } else if (phase === "blocked") {
@@ -534,6 +542,7 @@
 
   function resetToNextDraft(nextValues, nextRef, nextUrl) {
     ensureNativeAfterSaveInput("");
+    showInlineError("");
     const categoryInit = form.elements.namedItem("category_initial");
     if (categoryInit) categoryInit.value = nextValues.category || "其他";
     showValues(nextValues);
@@ -680,20 +689,25 @@
     if (isValidRecurringOrigin(record.values)) {
       const sameSeries = nativeValues.return_recurring_public_id === record.values.return_recurring_public_id;
       if (embedded && sameSeries) return embedded;
-      if (!hadInitialDraftResult && sameSeries) return nativeValues;
+      if (sameSeries && (!hadInitialDraftResult || nativeValues.currency_code === "")) return nativeValues;
     }
     return {currency_code: home, home_currency_code: home, merchant: "", category: "其他"};
+  }
+
+  function isUnspecifiedCurrencyDefault(defaults) {
+    return defaults.currency_unspecified === "1" || defaults.currency_code === "";
   }
 
   function buildCleanSingleSaveDraftValues(record, check, freshPayload) {
     const defaults = resolveSingleSaveScalarDefaults(record, check);
     const home = defaults.home_currency_code || defaults.currency_code || "CNY";
+    const nextCurrency = isUnspecifiedCurrencyDefault(defaults) ? "" : (defaults.currency_code || home);
     const next = {
       ...defaults,
       amount_major: "",
       merchant: defaults.merchant || "",
       category: defaults.category || "其他",
-      currency_code: defaults.currency_code || home,
+      currency_code: nextCurrency,
       home_currency_code: home,
       note: "",
       original_file: "",
@@ -701,6 +715,7 @@
       category_manual: "",
       funding_json: "[]",
     };
+    delete next.currency_unspecified;
     drafts.fields.forEach(name => {
       if (name.startsWith("return_") && record.values[name] !== undefined) next[name] = record.values[name];
     });
@@ -737,12 +752,13 @@
     const expenseId = ack?.originalTarget?.expenseId ? String(ack.originalTarget.expenseId) : "";
     const {nextValues, nextUrl} = buildReconciledNextDraft(record, check, expenseId);
     renderShelf();
+    let cleanupNote = "";
+    try { await removeFn(drafts.key(ack.clientRef)); } catch (_) { cleanupNote = "（浏览器旧缓存暂未清理）"; }
     showSavedBanner(
-      "账单已保存，所选图片已保留 · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "),
+      "账单已保存，所选图片已保留" + cleanupNote + " · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "),
       attachHref,
       "继续添加原件",
     );
-    try { await removeFn(drafts.key(ack.clientRef)); } catch (_) {}
     if (turn === epoch) resetToNextDraft(nextValues, null, nextUrl);
   }
 
@@ -829,7 +845,7 @@
 
   function settleUnresolvedConflictRecheck(record, turn) {
     if (turn !== epoch || currentRef !== record.clientRef || phase !== "blocked") return;
-    if (form.dataset.manualDraftState !== "blocked" || !actions.hidden) return;
+    if (form.dataset.manualDraftState === "original-handoff-pending" || !actions.hidden) return;
     blocked("暂时未能核实这笔草稿的保存结果，原输入仍在。请点击“查看保存结果”核对流水，或另记一笔。");
   }
 
@@ -864,7 +880,7 @@
   function showOriginal() {
     const metadata = findControl("original_file")?.value;
     if (!original) {
-      const deferringRecheck = isRecheckableMultilineConflict(drafts.read(currentRef)) && typeof window.fetch === "function";
+      const deferringRecheck = isRecheckableMultilineConflict(drafts.read(currentRef));
       if (metadata && !deferringRecheck) blocked("原件工具暂未加载，原稿与图片仍保留。请重新打开此页再继续。");
       return;
     }
@@ -879,7 +895,10 @@
           selectionFailed = true;
           submit.disabled = true;
           syncContinueAvailability();
-          notice("所选原文件暂时无法读取。原稿仍保留，请恢复浏览器存储，或重新选择图片。", "storage-error");
+          const msg = phase === "editing"
+            ? "所选原文件暂时无法读取。原稿仍保留，请恢复浏览器存储，或重新选择图片。"
+            : "所选原文件暂时无法读取。原稿仍保留，请恢复浏览器存储后再核对。";
+          notice(msg, "storage-error");
         }
         throw error;
       }
@@ -1310,9 +1329,16 @@
     }
   }
 
+  function handleCurrencyInput(event) {
+    if (event.target?.name !== "currency_code") return;
+    syncCurrencyConstraints();
+    if (event.target.value) showInlineError("");
+  }
+
   form.addEventListener("input", function (event) {
     handleCategoryInput(event);
     handleTimeControlInput(event);
+    handleCurrencyInput(event);
     showSummaries();
     if (!held || phase !== "editing" || selecting || selectionFailed) return;
     try {
@@ -1321,6 +1347,13 @@
     } catch (_) {
       notice("最新输入未能保留。请勿关闭此页；浏览器存储恢复后可继续提交。", "storage-error");
     }
+  });
+
+  form.addEventListener("change", function (event) {
+    if (event.target?.name !== "currency_code") return;
+    handleCurrencyInput(event);
+    if (!held || phase !== "editing" || selecting || selectionFailed) return;
+    try { persist("editing"); } catch (_) {}
   });
 
   try {
@@ -1393,8 +1426,22 @@
     return Boolean(continueSubmit && event.submitter === continueSubmit);
   }
 
+  function hasMissingEditingCurrency() {
+    if (phase !== "editing") return false;
+    const currencyEl = findControl("currency_code");
+    if (!currencyEl || (currencyEl.value || "").trim()) return false;
+    showInlineError("请先核对并选择这笔支出的原币种。");
+    currencyEl.focus?.();
+    return true;
+  }
+
+  function canBeginManualSubmit() {
+    if (!held || phase === "blocked" || posting || selecting || selectionFailed) return false;
+    return !hasMissingEditingCurrency();
+  }
+
   form.addEventListener("submit", function (event) {
-    if (!held || phase === "blocked" || posting || selecting || selectionFailed) {
+    if (!canBeginManualSubmit()) {
       event.preventDefault();
       return;
     }

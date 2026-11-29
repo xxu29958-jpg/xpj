@@ -3085,6 +3085,83 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     await flush();
     assert.equal(hOrig.actions.hidden, false);
     assert.equal(hOrig.form.dataset.manualDraftState, "blocked");
+
+    // R40-A2 / R40-B2: Without fetch, pre-upgrade blocked/conflict multiline draft WITH original_file
+    // shows "待核实" + "查看保存结果" (actions.hidden === true), NEVER "提交编号已被另一笔记录使用":
+    delete hOrig.window.fetch;
+    const refNoFetch = "5".repeat(31) + "e";
+    hOrig.window.TicketboxManualDrafts.save(hOrig.scope, refNoFetch, "blocked", {
+      amount_major: "38.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "无Fetch多行原件店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "meal\ntrain", original_file: fileMeta,
+    }, "conflict");
+    hOrig.window.location.hash = "#manual-" + refNoFetch;
+    hOrig.window.listeners.hashchange();
+    await flush();
+    assert.equal(hOrig.form.dataset.manualDraftState, "blocked");
+    assert.equal(hOrig.actions.hidden, true);
+    assert.equal(hOrig.form.querySelector("[data-manual-result]").hidden, false);
+    assert.ok(hOrig.status.textContent.includes("待核实") && !hOrig.status.textContent.includes("已被另一笔记录使用"));
+
+    // R40-A1 / R40-B1 + R40-N1/N2: Recurring single-save with unspecified currency (home CNY, first bill USD):
+    // reconciling restores currency_code === "" ("原币种待核对"), hides old 422 error, blocks submit when only amount filled,
+    // and submits USD after explicit USD selection:
+    const seriesId = "6dce3575-fb65-4df5-bb93-7bb270e8df9b";
+    const hRecUnspec = makeManualHarness({ skipAutoMount: true });
+    hRecUnspec.form.dataset.manualDraftResult = "rejected";
+    hRecUnspec.errorBox.hidden = false;
+    hRecUnspec.errorBox.textContent = "金额格式错误";
+    hRecUnspec.elements.currency_code.value = "USD";
+    hRecUnspec.elements.currency_code.options = [{ value: "CNY" }, { value: "USD" }];
+    hRecUnspec.elements.currency_code.appendChild = opt => { hRecUnspec.elements.currency_code.options.push(opt); };
+    hRecUnspec.elements.return_to = { name: "return_to", value: "recurring_occurrence", tagName: "INPUT" };
+    hRecUnspec.elements.return_recurring_public_id = { name: "return_recurring_public_id", value: seriesId, tagName: "INPUT" };
+    hRecUnspec.elements.return_month = { name: "return_month", value: "2026-10", tagName: "INPUT" };
+    vm.runInNewContext(manualSrc, {
+      window: hRecUnspec.window,
+      document: {
+        querySelector: sel => (
+          sel.includes("scope") ? hRecUnspec.form : sel.includes("actions") ? hRecUnspec.actions :
+          sel.includes("saved-banner") ? hRecUnspec.savedBanner : sel.includes("manual-error") ? hRecUnspec.errorBox : hRecUnspec.shelf
+        ),
+        createElement: tag => ({ tagName: String(tag || "").toUpperCase(), textContent: "", dataset: {}, append() {}, setAttribute() {} }),
+      },
+      URL,
+      CustomEvent: class { constructor(t) { this.type = t; } },
+    });
+    await flush();
+    const refRecUnspec = "5".repeat(31) + "f";
+    const recUnspec = hRecUnspec.window.TicketboxManualDrafts.save(hRecUnspec.scope, refRecUnspec, "submitted", {
+      amount_major: "19.00", currency_code: "USD", home_currency_code: "CNY",
+      merchant: "旧订阅", category: "订阅", spent_at: "2026-10-08T10:00", note: "",
+      return_to: "recurring_occurrence", return_recurring_public_id: seriesId, return_month: "2026-10", return_payment_expense_id: "",
+    });
+    hRecUnspec.window.location.href = `https://ticketbox.test/web/expenses/new?return_to=recurring_occurrence&return_recurring_public_id=${seriesId}&return_month=2026-10#manual-${refRecUnspec}`;
+    hRecUnspec.window.location.hash = "#manual-" + refRecUnspec;
+    hRecUnspec.window.listeners.hashchange();
+    await flush();
+    const ackUnspec = JSON.stringify({ scope: hRecUnspec.scope, clientRef: refRecUnspec, originalTarget: { expenseId: 105, rowVersion: 1 } });
+    const chkUnspec = JSON.stringify({
+      status: "matched", checkedValues: JSON.stringify(recUnspec.values),
+      initialValues: { currency_code: "", currency_unspecified: "1", home_currency_code: "CNY", merchant: "旧订阅", category: "其他" },
+    });
+    hRecUnspec.state.resolveBody(`<section data-manual-result-surface><div data-manual-draft-ack='${ackUnspec}' data-manual-receipt-check='${chkUnspec}'></div></section>`);
+    await flush();
+    assert.equal(hRecUnspec.errorBox.hidden, true);
+    assert.equal(hRecUnspec.elements.currency_code.value, "");
+    assert.equal(hRecUnspec.elements.currency_code.required, true);
+    hRecUnspec.elements.amount_major.value = "20.00";
+    const blockedSubmit = { submitter: hRecUnspec.submit, preventDefault() { this.prevented = true; } };
+    hRecUnspec.form.listeners.submit(blockedSubmit);
+    assert.equal(blockedSubmit.prevented, true);
+    assert.equal(hRecUnspec.form.dataset.manualDraftState, "editing");
+    assert.equal(hRecUnspec.window.TicketboxManualDrafts.read(hRecUnspec.elements.client_ref.value), null);
+    hRecUnspec.elements.currency_code.value = "USD";
+    hRecUnspec.form.listeners.input({ target: hRecUnspec.elements.currency_code, isTrusted: true });
+    assert.equal(hRecUnspec.elements.currency_code.required, false);
+    const allowedSubmit = { submitter: hRecUnspec.submit, preventDefault() { this.prevented = true; } };
+    hRecUnspec.form.listeners.submit(allowedSubmit);
+    assert.equal(Boolean(allowedSubmit.prevented), false);
+    assert.equal(hRecUnspec.window.TicketboxManualDrafts.read(hRecUnspec.elements.client_ref.value).values.currency_code, "USD");
   }
 
   await verifyRound11CategoryInvariants();
