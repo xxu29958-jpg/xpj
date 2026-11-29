@@ -2581,12 +2581,89 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(preservedInsideDetail.href, "/web/expenses/42/edit?ledger_id=ldg");
   }
 
+  async function verifyRound35NativeSubmittedRetryLocks() {
+    // R35-A1 / R35-B1 (a): Normal single-save submitted draft hitting storage error on "继续原提交" keeps
+    // currency_code + time selects disabled and manualDraftState="submitted", then submits CNY cleanly on recovery:
+    const hSubSingle = makeManualHarness({ throwOnPersist: true, withTimeFields: true });
+    await flush();
+    const refSubSingle = "6".repeat(32);
+    hSubSingle.window.TicketboxManualDrafts.save(hSubSingle.scope, refSubSingle, "submitted", {
+      amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "普通已提店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "",
+      time_precision: "date_only", calendar_revision: "1", user_local_date: "2026-11-27",
+      source_timezone: "UTC", source_utc_offset_seconds: "0", accounting_date: "2026-11-27",
+    });
+    hSubSingle.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refSubSingle;
+    hSubSingle.window.location.hash = "#manual-" + refSubSingle;
+    hSubSingle.window.listeners.hashchange();
+    await flush();
+    assert.equal(hSubSingle.form.dataset.manualDraftState, "submitted");
+    assert.equal(hSubSingle.elements.currency_code.disabled, true);
+    assert.equal(hSubSingle.elements.time_precision.disabled, true);
+    assert.equal(hSubSingle.elements.source_utc_offset_seconds.disabled, true);
+
+    hSubSingle.state.allowThrow = true;
+    const failSingleRetry = { submitter: hSubSingle.submit, preventDefault() { this.prevented = true; } };
+    hSubSingle.form.listeners.submit(failSingleRetry);
+    assert.equal(failSingleRetry.prevented, true);
+    assert.equal(hSubSingle.form.dataset.manualDraftState, "submitted");
+    assert.equal(hSubSingle.elements.amount_major.readOnly, true);
+    assert.equal(hSubSingle.elements.currency_code.disabled, true);
+    assert.equal(hSubSingle.elements.time_precision.disabled, true);
+    assert.equal(hSubSingle.elements.source_utc_offset_seconds.disabled, true);
+    assert.equal(hSubSingle.submit.disabled, false);
+
+    hSubSingle.state.allowThrow = false;
+    const okSingleRetry = { submitter: hSubSingle.submit, preventDefault() { this.prevented = true; } };
+    hSubSingle.form.listeners.submit(okSingleRetry);
+    assert.equal(Boolean(okSingleRetry.prevented), false);
+    assert.equal(hSubSingle.elements.client_ref.value, refSubSingle);
+    assert.equal(hSubSingle.elements.currency_code.disabled, false);
+    assert.equal(hSubSingle.elements.currency_code.value, "CNY");
+
+    // R35-A1 / R35-B1 (b): No-fetch continue submitted draft hitting storage error ALSO keeps selects disabled,
+    // while initial editing draft hitting storage error stays editable:
+    const hSubNoFetch = makeManualHarness({ throwOnPersist: true, withTimeFields: true });
+    await flush();
+    delete hSubNoFetch.window.fetch;
+    hSubNoFetch.state.allowThrow = true;
+    const failInitialEdit = { submitter: hSubNoFetch.submit, preventDefault() { this.prevented = true; } };
+    hSubNoFetch.form.listeners.submit(failInitialEdit);
+    assert.equal(failInitialEdit.prevented, true);
+    assert.equal(hSubNoFetch.form.dataset.manualDraftState, "storage-error");
+    assert.equal(hSubNoFetch.elements.currency_code.disabled, false);
+    assert.equal(hSubNoFetch.elements.amount_major.readOnly, false);
+
+    hSubNoFetch.state.allowThrow = false;
+    const refNoFetchCont = "5".repeat(32);
+    hSubNoFetch.window.TicketboxManualDrafts.save(hSubNoFetch.scope, refNoFetchCont, "submitted", {
+      amount_major: "29.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "无Fetch已提店", category: "办公", spent_at: "2026-10-08T16:00", note: "",
+      time_precision: "date_only", calendar_revision: "1", user_local_date: "2026-11-27",
+      source_timezone: "UTC", source_utc_offset_seconds: "0", accounting_date: "2026-11-27",
+    }, "", "continue");
+    hSubNoFetch.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refNoFetchCont;
+    hSubNoFetch.window.location.hash = "#manual-" + refNoFetchCont;
+    hSubNoFetch.window.listeners.hashchange();
+    await flush();
+    hSubNoFetch.state.allowThrow = true;
+    const failNoFetchCont = { submitter: hSubNoFetch.submit, preventDefault() { this.prevented = true; } };
+    hSubNoFetch.form.listeners.submit(failNoFetchCont);
+    assert.equal(failNoFetchCont.prevented, true);
+    assert.equal(hSubNoFetch.form.dataset.manualDraftState, "submitted");
+    assert.equal(hSubNoFetch.elements.currency_code.disabled, true);
+    assert.equal(hSubNoFetch.elements.time_precision.disabled, true);
+    assert.equal(hSubNoFetch.elements.source_utc_offset_seconds.disabled, true);
+    assert.equal(hSubNoFetch.submit.disabled, false);
+  }
+
   await verifyRound11CategoryInvariants();
   await verifyConflictedDraftNeverAutoDeletes();
   const reconciledContinueUrl = await verifyRecurringLostAckReconcileParity();
   await verifyRound32FactSurfaceAndReopenParity(reconciledContinueUrl);
   await verifyRound33ManualRetryAndScopedSurfaceParity();
   await verifyRound34StorageAndSurfaceBoundaries();
+  await verifyRound35NativeSubmittedRetryLocks();
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;

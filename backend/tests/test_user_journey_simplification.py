@@ -1721,6 +1721,30 @@ def _edge_recurring_result_and_single_save_steps(
         'funding: f.elements.funding_json.value, paymentInput: f.elements.return_payment_expense_id?.value || "", '
         'returnHref: a?.getAttribute("href") || "", search: location.search }); })()',
     ))
+    # R35-A1 / R35-B1 in Real Edge: seed a submitted single-save draft, activate via hashchange with fetch blocked (503),
+    # click "继续原提交" while Storage.setItem throws, and assert currency_code.disabled===true & state==="submitted"!
+    locked_select_check = _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const d = window.TicketboxManualDrafts; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        'const rSub = "6".repeat(32); '
+        'if (!window.__seededR35) { window.__seededR35 = 1; '
+        'd.save(scope, rSub, "submitted", { amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY", '
+        'merchant: "边缘锁定店", category: "餐饮", spent_at: f.elements.spent_at.value, note: "" }); '
+        'window.__origFetchR35 = window.fetch; window.fetch = async () => ({ ok: false, status: 503 }); '
+        'location.hash = "#manual-" + rSub; return ""; } '
+        'if (f.dataset.manualDraftState !== "submitted" || f.querySelector("[data-manual-submit]").disabled) return ""; '
+        'const origSet = Storage.prototype.setItem; '
+        'Storage.prototype.setItem = function () { throw new DOMException("quota", "QuotaExceededError"); }; '
+        'f.querySelector("[data-manual-submit]").click(); '
+        'Storage.prototype.setItem = origSet; window.fetch = window.__origFetchR35; '
+        'const out = [f.dataset.manualDraftState, String(f.elements.currency_code.disabled), String(f.elements.amount_major.readOnly)].join("|"); '
+        'd.acknowledge({ scope, clientRef: rSub }); history.replaceState(null, "", location.pathname + location.search); return out; })()',
+    )
+    assert locked_select_check == "submitted|true|true", locked_select_check
+    page.request("Page.reload", {"ignoreCache": True})
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+    _poll_edge_value(cdp, page, 'document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing" ? "ready_for_p5" : ""')
 
     # R34-B2 + R32-A1: Native no-fetch continue hitting transient storage error -> user switches to normal "记下这笔支出" ->
     # MUST NOT leak after_save=continue; lands on /web/expenses/<p5>/edit -> draft acked -> click "付款来源" opens /funding!

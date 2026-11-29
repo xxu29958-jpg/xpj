@@ -937,17 +937,22 @@
     }, 0);
   }
 
-  function persistSubmittedBeforePost() {
+  function restoreAfterPersistFailure(message) {
     const lockedSubmitted = phase === "submitted";
+    posting = false;
+    ensureNativeAfterSaveInput("");
+    readOnly(lockedSubmitted);
+    submit.disabled = selectionFailed;
+    syncContinueAvailability();
+    notice(message, lockedSubmitted ? "submitted" : "storage-error");
+  }
+
+  function persistSubmittedBeforePost() {
     try {
       persist("submitted", "continue");
       return true;
     } catch (_) {
-      posting = false;
-      readOnly(lockedSubmitted);
-      submit.disabled = selectionFailed;
-      syncContinueAvailability();
-      notice("草稿尚未保留，这次没有发送。请保留此页，检查浏览器存储后再试。", lockedSubmitted ? "submitted" : "storage-error");
+      restoreAfterPersistFailure("草稿尚未保留，这次没有发送。请保留此页，检查浏览器存储后再试。");
       return false;
     }
   }
@@ -1124,9 +1129,8 @@
       submit.disabled = true;
       notice("正在保存这笔支出…", "submitting");
     } catch (_) {
-      ensureNativeAfterSaveInput("");
       event.preventDefault();
-      notice("提交内容未能保留，这次没有发送。请勿关闭此页，检查浏览器存储后再试。", "storage-error");
+      restoreAfterPersistFailure("提交内容未能保留，这次没有发送。请勿关闭此页，检查浏览器存储后再试。");
     }
   });
 
