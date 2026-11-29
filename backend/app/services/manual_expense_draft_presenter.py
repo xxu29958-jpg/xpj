@@ -46,6 +46,7 @@ def manual_receipt_check_payload(
     request_fingerprint: str | None = None,
     funding_accounts: list[Any] | None = None,
     time_form: dict[str, Any] | None = None,
+    initial_values: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "status": status,
@@ -60,6 +61,8 @@ def manual_receipt_check_payload(
         payload["fundingAccounts"] = funding_accounts
     if time_form is not None:
         payload["timeForm"] = time_form
+    if initial_values is not None:
+        payload["initialValues"] = initial_values
     return payload
 
 

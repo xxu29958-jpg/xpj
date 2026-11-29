@@ -167,7 +167,7 @@
       return typeof verifiedSerializedValues === "string" &&
         verifiedSerializedValues.length > 0 &&
         typeof record.values.note === "string" &&
-        record.values.note.includes("\n") &&
+        /[\r\n]/.test(record.values.note) &&
         JSON.stringify(fieldValues(record.values)) === verifiedSerializedValues;
     }
 

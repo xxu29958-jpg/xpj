@@ -33,7 +33,8 @@
         data-manual-draft-scope="{{ manual_draft_scope | tojson | forceescape }}"
         data-manual-draft-result="{{ manual_draft_result }}"
         data-manual-draft-error-code="{{ manual_draft_error_code | default('') }}"{% if fresh_time_form is defined and fresh_time_form %}
-        data-manual-fresh-time="{{ fresh_time_form | tojson | forceescape }}"{% endif %}>
+        data-manual-fresh-time="{{ fresh_time_form | tojson | forceescape }}"{% endif %}{% if clean_initial_defaults is defined and clean_initial_defaults %}
+        data-manual-initial-values="{{ clean_initial_defaults | tojson | forceescape }}"{% endif %}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="ledger_id" value="{{ form_ledger_id }}">
     <input type="hidden" name="expected_device_public_id" value="{{ form_device_public_id }}">

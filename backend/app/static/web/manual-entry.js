@@ -27,6 +27,7 @@
   const refInput = form.elements.namedItem("client_ref");
   const nativeRef = refInput.value;
   let nativeResult = form.dataset.manualDraftResult;
+  const hadInitialDraftResult = Boolean(nativeResult);
   let nativeErrorCode = form.dataset.manualDraftErrorCode || "";
   let scope;
   let currentRef = nativeRef;
@@ -62,7 +63,7 @@
     if (savedBanner) savedBanner.hidden = true;
   }
 
-  function showSavedBanner(summaryText, detailHref) {
+  function showSavedBanner(summaryText, detailHref, linkLabel) {
     if (!savedBanner) return;
     const textNode = savedBanner.querySelector("[data-manual-saved-text]");
     const linkNode = savedBanner.querySelector("[data-manual-saved-link]");
@@ -70,6 +71,7 @@
     if (linkNode) {
       linkNode.hidden = !detailHref;
       if (detailHref) linkNode.href = detailHref;
+      linkNode.textContent = linkLabel || "查看上一笔";
     }
     savedBanner.hidden = false;
   }
@@ -312,6 +314,15 @@
     return withValues.href.length <= MAX_VERIFY_GET_URL_LENGTH ? withValues.href : href.href;
   }
 
+  function blockedNoticeMessage(record) {
+    if (isRecheckableMultilineConflict(record) && typeof window.fetch === "function") {
+      return "正在核实这笔草稿的保存结果，原输入与所选原件均保留…";
+    }
+    return record?.serverResult === "conflict"
+      ? "这份草稿的提交编号已被另一笔记录使用，原输入仍在。请先核对流水，或另记一笔。"
+      : "这份草稿暂不能提交，输入仍在。请先核对流水与当前账号、账本。";
+  }
+
   function showPhase(record) {
     const restored = !!record;
     form.dataset.manualDraftPhase = phase;
@@ -326,13 +337,12 @@
     submit.disabled = phase === "blocked" || selecting || selectionFailed;
     submit.textContent = phase === "submitted" ? "继续原提交" : "记下这笔支出";
     syncContinueAvailability();
-    actions.hidden = phase === "editing";
+    const recheckingConflict = phase === "blocked" && isRecheckableMultilineConflict(record) && typeof window.fetch === "function";
+    actions.hidden = phase === "editing" || recheckingConflict;
     if (phase === "submitted") {
       notice("还未确认保存结果。可以先查看结果；继续提交仍是原来这一笔。", "submitted");
     } else if (phase === "blocked") {
-      notice(record?.serverResult === "conflict"
-        ? "这份草稿的提交编号已被另一笔记录使用，原输入仍在。请先核对流水，或另记一笔。"
-        : "这份草稿暂不能提交，输入仍在。请先核对流水与当前账号、账本。", "blocked");
+      notice(blockedNoticeMessage(record), "blocked");
     } else {
       notice(restored ? "草稿已恢复，继续这一笔。" : "填写后自动保留在此浏览器。", "editing");
     }
@@ -487,12 +497,17 @@
   }
 
   function hasMultilineNote(record) {
-    return Boolean(record && typeof record.values?.note === "string" && record.values.note.includes("\n"));
+    return Boolean(record && typeof record.values?.note === "string" && /[\r\n]/.test(record.values.note));
+  }
+
+  function isRecheckableMultilineConflict(record) {
+    return Boolean(!nativeResult && isConflictRecord(record) && hasMultilineNote(record));
   }
 
   function canReconcileDraftRecord(record) {
-    if (typeof window.fetch !== "function" || !record || record.values.original_file) return false;
-    if (isConflictRecord(record) && !hasMultilineNote(record)) return false;
+    if (typeof window.fetch !== "function" || !record) return false;
+    if (isRecheckableMultilineConflict(record)) return true;
+    if (isConflictRecord(record) || record.values.original_file) return false;
     return record.phase === "submitted" || record.phase === "blocked";
   }
 
@@ -519,6 +534,8 @@
 
   function resetToNextDraft(nextValues, nextRef, nextUrl) {
     ensureNativeAfterSaveInput("");
+    const categoryInit = form.elements.namedItem("category_initial");
+    if (categoryInit) categoryInit.value = nextValues.category || "其他";
     showValues(nextValues);
     retained = false;
     if (nextUrl) {
@@ -553,13 +570,29 @@
     try { return JSON.parse(raw); } catch (_) { return null; }
   }
 
+  function readEmbeddedInitialDefaults() {
+    const raw = form.dataset ? form.dataset.manualInitialValues : "";
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+
+  function formatCurrentLocalMinutes() {
+    const now = new Date();
+    const pad = n => String(n).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  }
+
   function resolveReconciledTimeForm(check) {
     if (check && check.timeForm && typeof check.timeForm === "object") {
       syncTimeFormControls(check.timeForm);
       return check.timeForm;
     }
     const embedded = readEmbeddedFreshTimeForm();
-    if (embedded) return embedded;
+    if (embedded) {
+      syncTimeFormControls(embedded);
+      return embedded;
+    }
+    if (hadInitialDraftResult) return null;
     const tf = {};
     TIME_FIELD_NAMES.forEach(k => { if (nativeValues[k] !== undefined) tf[k] = nativeValues[k]; });
     return Object.keys(tf).length > 0 ? {...tf, wall_time: nativeValues.spent_at || ""} : null;
@@ -567,7 +600,9 @@
 
   function reconciledContinuePayload(check) {
     const tf = resolveReconciledTimeForm(check);
-    const fallbackWall = tf ? (tf.wall_time || "") : (nativeValues.spent_at || "");
+    const fallbackWall = tf
+      ? (tf.wall_time || "")
+      : (hadInitialDraftResult ? formatCurrentLocalMinutes() : (nativeValues.spent_at || ""));
     const fallbackDate = tf ? (tf.user_local_date || "") : (/^\d{4}-\d{2}-\d{2}/.exec(fallbackWall)?.[0] || "");
     return {
       funding_accounts: resolveReconciledFundingAccounts(check),
@@ -638,19 +673,47 @@
     return baseUrl.href.length <= MAX_VERIFY_GET_URL_LENGTH ? (baseUrl.pathname + baseUrl.search) : "/web/expenses/new";
   }
 
+  function resolveSingleSaveScalarDefaults(record, check) {
+    if (check && check.initialValues && typeof check.initialValues === "object") return check.initialValues;
+    const embedded = readEmbeddedInitialDefaults();
+    const home = embedded?.home_currency_code || nativeValues.home_currency_code || "CNY";
+    if (isValidRecurringOrigin(record.values)) {
+      const sameSeries = nativeValues.return_recurring_public_id === record.values.return_recurring_public_id;
+      if (embedded && sameSeries) return embedded;
+      if (!hadInitialDraftResult && sameSeries) return nativeValues;
+    }
+    return {currency_code: home, home_currency_code: home, merchant: "", category: "其他"};
+  }
+
+  function buildCleanSingleSaveDraftValues(record, check, freshPayload) {
+    const defaults = resolveSingleSaveScalarDefaults(record, check);
+    const home = defaults.home_currency_code || defaults.currency_code || "CNY";
+    const next = {
+      ...defaults,
+      amount_major: "",
+      merchant: defaults.merchant || "",
+      category: defaults.category || "其他",
+      currency_code: defaults.currency_code || home,
+      home_currency_code: home,
+      note: "",
+      original_file: "",
+      category_choice: "",
+      category_manual: "",
+      funding_json: "[]",
+    };
+    drafts.fields.forEach(name => {
+      if (name.startsWith("return_") && record.values[name] !== undefined) next[name] = record.values[name];
+    });
+    applyFreshTimeFields(next, freshPayload);
+    return next;
+  }
+
   function buildReconciledNextDraft(record, check, expenseId) {
     const wantsContinue = record.afterSave === "continue";
+    const freshPayload = reconciledContinuePayload(check);
     const nextValues = wantsContinue
-      ? buildContinuedDraftValues(record.values, reconciledContinuePayload(check))
-      : {
-        ...nativeValues,
-        amount_major: "",
-        note: "",
-        original_file: "",
-        category_choice: "",
-        category_manual: "",
-        funding_json: "[]",
-      };
+      ? buildContinuedDraftValues(record.values, freshPayload)
+      : buildCleanSingleSaveDraftValues(record, check, freshPayload);
     const returnHref = check.returnHref || buildReconciledRecurringReturnHref(record.values, expenseId);
     syncContinueOrigin(
       {return_href: returnHref, return_payment_expense_id: isValidRecurringOrigin(record.values) ? expenseId : ""},
@@ -662,7 +725,51 @@
     return {nextValues, nextUrl};
   }
 
-  function applyReconciledReceipt(doc, record, ack, serializedValues) {
+  function presentOriginalHandoffPending(record, message) {
+    actions.hidden = true;
+    result.hidden = false;
+    result.href = resultLookupHref(record, true);
+    notice(message, "original-handoff-pending");
+  }
+
+  async function finalizeReconciledOriginalHandoff(doc, record, ack, check, attachHref, removeFn, turn) {
+    const {amountLabel} = extractReconciledBannerMeta(doc, record.values.amount_major);
+    const expenseId = ack?.originalTarget?.expenseId ? String(ack.originalTarget.expenseId) : "";
+    const {nextValues, nextUrl} = buildReconciledNextDraft(record, check, expenseId);
+    renderShelf();
+    showSavedBanner(
+      "账单已保存，所选图片已保留 · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "),
+      attachHref,
+      "继续添加原件",
+    );
+    try { await removeFn(drafts.key(ack.clientRef)); } catch (_) {}
+    if (turn === epoch) resetToNextDraft(nextValues, null, nextUrl);
+  }
+
+  async function completeReconciledOriginalHandoff(doc, record, ack, check, serializedValues, turn) {
+    const handoffFn = window.TicketboxManualOriginal?.handoff;
+    const removeFn = window.TicketboxDraftFiles?.remove;
+    if (typeof handoffFn !== "function" || typeof removeFn !== "function") {
+      presentOriginalHandoffPending(record, "账单已保存，所选图片仍保留在此浏览器。请点击“查看保存结果”继续添加原件；不会重复创建账单。");
+      return;
+    }
+    try {
+      const attachHref = await handoffFn(ack);
+      if (turn !== epoch || !isLiveSnapshotUnchanged(record.clientRef, serializedValues)) return;
+      if (!attachHref) {
+        presentOriginalHandoffPending(record, "账单已保存，原件暂未接续完成。原稿与图片仍保留，请点击“查看保存结果”重试接续；不会重复创建账单。");
+        return;
+      }
+      if (!drafts.acknowledge(ack, undefined, serializedValues)) return;
+      await finalizeReconciledOriginalHandoff(doc, record, ack, check, attachHref, removeFn, turn);
+    } catch (_) {
+      if (turn === epoch) {
+        presentOriginalHandoffPending(record, "账单已保存，原件暂未接续完成。原稿与图片仍保留，请点击“查看保存结果”重试接续；不会重复创建账单。");
+      }
+    }
+  }
+
+  async function applyReconciledReceipt(doc, record, ack, serializedValues, turn) {
     if (!isLiveSnapshotUnchanged(record.clientRef, serializedValues)) return;
     const check = readReceiptCheck(doc, serializedValues);
     const checkStatus = check ? check.status : "unproven";
@@ -672,7 +779,12 @@
       blocked("这份草稿的提交编号已被另一笔记录使用，原输入仍保留。请先核对流水，或另记一笔。");
       return;
     }
-    if (checkStatus !== "matched" || !drafts.acknowledge(ack, undefined, serializedValues)) return;
+    if (checkStatus !== "matched") return;
+    if (record.values.original_file) {
+      await completeReconciledOriginalHandoff(doc, record, ack, check, serializedValues, turn);
+      return;
+    }
+    if (!drafts.acknowledge(ack, undefined, serializedValues)) return;
     const {detailHref, amountLabel} = extractReconciledBannerMeta(doc, record.values.amount_major);
     const expenseId = ack?.originalTarget?.expenseId ? String(ack.originalTarget.expenseId) : "";
     const {nextValues, nextUrl} = buildReconciledNextDraft(record, check, expenseId);
@@ -715,6 +827,12 @@
     });
   }
 
+  function settleUnresolvedConflictRecheck(record, turn) {
+    if (turn !== epoch || currentRef !== record.clientRef || phase !== "blocked") return;
+    if (form.dataset.manualDraftState !== "blocked" || !actions.hidden) return;
+    blocked("暂时未能核实这笔草稿的保存结果，原输入仍在。请点击“查看保存结果”核对流水，或另记一笔。");
+  }
+
   async function reconcileSubmittedDraft(record, turn) {
     if (!canReconcileDraftRecord(record)) return;
     form.dataset.manualReconciling = "1";
@@ -727,9 +845,12 @@
       if (turn !== epoch || currentRef !== record.clientRef || !canApplyPhase) return;
       const doc = new window.DOMParser().parseFromString(htmlText, "text/html");
       const ack = extractMatchingAck(doc, record.clientRef);
-      if (ack) applyReconciledReceipt(doc, record, ack, serializedValues);
+      if (ack) await applyReconciledReceipt(doc, record, ack, serializedValues, turn);
     } catch (_) { /* Read-only reconciliation is opportunistic; keep immutable submitted state on failure. */ }
-    finally { delete form.dataset.manualReconciling; }
+    finally {
+      delete form.dataset.manualReconciling;
+      settleUnresolvedConflictRecheck(record, turn);
+    }
   }
 
   function waitForLockRelease(ref, mustExist, turn) {
@@ -741,9 +862,10 @@
   }
 
   function showOriginal() {
-    const metadata = form.elements.namedItem("original_file")?.value;
+    const metadata = findControl("original_file")?.value;
     if (!original) {
-      if (metadata) blocked("原件工具暂未加载，原稿与图片仍保留。请重新打开此页再继续。");
+      const deferringRecheck = isRecheckableMultilineConflict(drafts.read(currentRef)) && typeof window.fetch === "function";
+      if (metadata && !deferringRecheck) blocked("原件工具暂未加载，原稿与图片仍保留。请重新打开此页再继续。");
       return;
     }
     const ref = currentRef, turn = epoch;
@@ -842,7 +964,7 @@
     showPhase(drafts.read(ref) || record);
     showOriginal();
     const shouldReconcile = (phase === "submitted" && record && !isStoredConflict) ||
-      (!nativeResult && record && isStoredConflict && hasMultilineNote(record));
+      isRecheckableMultilineConflict(record);
     if (shouldReconcile) void reconcileSubmittedDraft(record, turn);
   }
 
@@ -1010,9 +1132,9 @@
   function applyFreshTimeFields(nextValues, payload) {
     const tf = payload.time_form;
     if (tf) {
-      nextValues.spent_at = tf.wall_time || nextValues.spent_at;
+      nextValues.spent_at = tf.wall_time ?? (nextValues.spent_at || "");
       TIME_FIELD_NAMES.forEach(key => {
-        if ((findControl(key) || nextValues[key] !== undefined) && tf[key] !== undefined) nextValues[key] = String(tf[key]);
+        if (tf[key] !== undefined) nextValues[key] = String(tf[key]);
       });
       return;
     }

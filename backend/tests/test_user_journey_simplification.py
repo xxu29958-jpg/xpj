@@ -2074,6 +2074,47 @@ def _seed_march_manual_receipt(
     return expense.id
 
 
+def _seed_legacy_22_manual_receipt(
+    db, *, ledger_id: str, account_id: int, device_id: int, client_ref: str, amount_cents: int, merchant: str
+) -> int:
+    from datetime import timedelta
+
+    from app.models import ApiIdempotencyKey
+    from app.routes import web_expense_create
+    from app.services.expense_response_service import expense_to_response
+    from app.services.expense_service._create import _insert_manual_expense
+    from app.services.manual_expense_receipt import (
+        _manual_receipt_key,
+        _manual_request_fingerprint,
+        local_ref_storage_key,
+    )
+    from app.services.time_service import now_utc
+
+    legacy_payload = web_expense_create._manual_expense_payload(
+        amount_major=f"{amount_cents / 100:.2f}", currency_code="CNY", merchant=merchant,
+        category="餐饮", note="", spent_at="2026-03-01T09:00",
+        client_ref=client_ref, home_currency="CNY", time_fields=None,
+    )
+    legacy_payload.funding = []
+    fp = _manual_request_fingerprint(legacy_payload)
+    expense = _insert_manual_expense(
+        db, legacy_payload, ledger_id,
+        draft_idempotency_key=local_ref_storage_key(device_id, client_ref),
+        draft_request_fingerprint=fp, actor_account_id=account_id, actor_device_id=device_id,
+    )
+    receipt = expense_to_response(db, tenant_id=ledger_id, expense=expense)
+    now = now_utc()
+    db.add(ApiIdempotencyKey(
+        tenant_id=ledger_id, idempotency_key=_manual_receipt_key(device_id, client_ref),
+        operation="create_manual_expense", target_type="expense", resource_type="expense",
+        resource_id=str(expense.id), request_fingerprint=fp, status="succeeded",
+        response_body=receipt.model_dump(mode="json"), created_at=now, completed_at=now,
+        expires_at=now + timedelta(days=30),
+    ))
+    db.commit()
+    return expense.id
+
+
 def _edge_fresh_multiline_reconcile(cdp, page, port: int, ledger_id: str) -> str:
     new_url = f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
     ref_fresh = _poll_edge_value(
@@ -2163,12 +2204,12 @@ def _edge_prefix_crlf_reconcile_and_retry(
         f'window.__origFetchCrlf = window.fetch; window.fetch = async () => ({{ ok: false, status: 503 }}); '
         f'location.hash = "#manual-" + {json.dumps(ref_crlf_ret)}; return ""; }} '
         f'if (f.dataset.manualDraftState !== "submitted" || f.querySelector("[data-manual-submit]").disabled) return ""; '
-        f'window.fetch = window.__origFetchCrlf; f.querySelector("[data-manual-submit]").click(); return "clicked"; }})()',
+        f'window.fetch = window.__origFetchCrlf; return "ready_crlf_ret"; }})()',
     )
-    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    _submit_and_wait_edit(cdp, page, nav_frame_id, port)
     crlf_retry_acked = _poll_edge_value(
         cdp, page,
-        f'document.readyState === "complete" && window.TicketboxManualDrafts?.read({json.dumps(ref_crlf_ret)}) === null ? "acked" : ""',
+        f'window.TicketboxManualDrafts?.read({json.dumps(ref_crlf_ret)}) === null ? "acked" : ""',
     )
     return {
         "crlfReconciled": pre_blocked_rec, "resultRecovered": result_surface_recovered,
@@ -2203,17 +2244,37 @@ def _edge_seed_shelf_and_open_legacy_422(
     )
     nav_clean = page.request("Page.navigate", {"url": new_url})
     cdp._wait_for_document(page, nav_clean, f"http://127.0.0.1:{port}/web/expenses/new")
+    _poll_edge_value(cdp, page, 'document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing" ? "ok" : ""')
+    page._events.clear()
     _poll_edge_value(
         cdp, page,
         '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
-        'if (f?.dataset.manualDraftState !== "editing") return ""; '
         '["time_precision","calendar_revision","user_local_date","source_timezone","source_utc_offset_seconds","accounting_date"]'
         '.forEach(n => f.querySelectorAll(`[name="${n}"]`).forEach(el => el.remove())); '
-        'f.elements.amount_major.value = "not-a-number"; f.elements.spent_at.value = "2026-11-02T09:00"; '
+        'window.__pre422 = 1; f.elements.amount_major.value = "not-a-number"; f.elements.spent_at.value = "2026-11-02T09:00"; '
         'f.submit(); return "posted_legacy_422"; })()',
     )
     assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+    _wait_ready_422_page(cdp, page)
     return zone_summary
+
+
+def _wait_ready_422_page(cdp, page) -> None:
+    _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const err = document.querySelector("[data-manual-error]"); '
+        'return !window.__pre422 && document.readyState === "complete" && '
+        'f?.dataset.manualDraftResult === "rejected" && f?.dataset.manualDraftState === "editing" && '
+        'err && !err.hidden ? "ready_422" : ""; })()',
+    )
+
+
+def _submit_and_wait_edit(cdp, page, nav_frame_id: str, port: int) -> None:
+    page._events.clear()
+    _poll_edge_value(cdp, page, '(() => { document.querySelector("[data-manual-submit]").click(); return "clicked"; })()')
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    _poll_edge_value(cdp, page, 'document.readyState === "complete" && location.pathname.endsWith("/edit") ? "on_edit" : ""')
 
 
 def _edge_legacy_422_shelf_actions(
@@ -2230,8 +2291,7 @@ def _edge_legacy_422_shelf_actions(
     shelf_edit_saved = json.loads(_poll_edge_value(
         cdp, page,
         f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
-        f'const err = document.querySelector("[data-manual-error]"); '
-        f'const d = window.TicketboxManualDrafts; if (document.readyState !== "complete" || !f || !err || err.hidden) return ""; '
+        f'const d = window.TicketboxManualDrafts; if (!f || !d) return ""; '
         f'if (!window.__checkedLegacyDom) {{ window.__initialLegacyHasPrecision = Boolean(f.elements.namedItem("time_precision")); '
         f'window.__checkedLegacyDom = 1; f.elements.amount_major.value = "12.00"; '
         f'f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
@@ -2249,12 +2309,12 @@ def _edge_legacy_422_shelf_actions(
         f'const link = Array.from(document.querySelectorAll("[data-manual-draft-shelf] a")).find(a => a.href.endsWith({json.dumps(ref_sub)})); '
         f'if (!link) return ""; link.click(); return ""; }} '
         f'if (f.dataset.manualDraftState !== "submitted" || f.querySelector("[data-manual-submit]").disabled) return ""; '
-        f'window.fetch = window.__origFetch422; f.querySelector("[data-manual-submit]").click(); return "posted"; }})()',
+        f'window.fetch = window.__origFetch422; return "ready_post"; }})()',
     )
-    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    _submit_and_wait_edit(cdp, page, nav_frame_id, port)
     sub_acked = _poll_edge_value(
         cdp, page,
-        f'document.readyState === "complete" && window.TicketboxManualDrafts?.read({json.dumps(ref_sub)}) === null ? "acked_sub" : ""',
+        f'window.TicketboxManualDrafts?.read({json.dumps(ref_sub)}) === null ? "acked_sub" : ""',
     )
     return {
         "zoneSummary": zone_summary, "shelfEditSaved": shelf_edit_saved,
@@ -2266,16 +2326,18 @@ def _post_legacy_422_page(cdp, page, nav_frame_id: str, port: int, ledger_id: st
     new_url = f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
     nav_clean = page.request("Page.navigate", {"url": new_url})
     cdp._wait_for_document(page, nav_clean, f"http://127.0.0.1:{port}/web/expenses/new")
+    _poll_edge_value(cdp, page, 'document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing" ? "ok" : ""')
+    page._events.clear()
     _poll_edge_value(
         cdp, page,
         '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
-        'if (f?.dataset.manualDraftState !== "editing") return ""; '
         '["time_precision","calendar_revision","user_local_date","source_timezone","source_utc_offset_seconds","accounting_date"]'
         '.forEach(n => f.querySelectorAll(`[name="${n}"]`).forEach(el => el.remove())); '
-        'f.elements.amount_major.value = "not-a-number"; f.elements.spent_at.value = "2026-11-02T09:00"; '
+        'window.__pre422 = 1; f.elements.amount_major.value = "not-a-number"; f.elements.spent_at.value = "2026-11-02T09:00"; '
         'f.submit(); return "posted_legacy_422"; })()',
     )
     assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+    _wait_ready_422_page(cdp, page)
 
 
 def _edge_r38_date_edit_and_march_continue_from_422(
@@ -2295,12 +2357,10 @@ def _edge_r38_date_edit_and_march_continue_from_422(
         "source_timezone": "Asia/Shanghai", "source_utc_offset_seconds": "28800", "accounting_date": "2026-03-01",
     })
     _post_legacy_422_page(cdp, page, nav_frame_id, port, ledger_id)
-    # R38-A2 / R38-B1: Open date_only (2026-10-31) draft on genuine 22-field 422 page, change visible date to 2026-11-02, submit:
     _poll_edge_value(
         cdp, page,
         f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
-        f'const err = document.querySelector("[data-manual-error]"); const d = window.TicketboxManualDrafts; '
-        f'if (document.readyState !== "complete" || !f || !err || err.hidden) return ""; '
+        f'const d = window.TicketboxManualDrafts; if (!f || !d) return ""; '
         f'if (!window.__seededR38Date) {{ window.__seededR38Date = 1; const scope = JSON.parse(f.dataset.manualDraftScope); '
         f'd.save(scope, {json.dumps(ref_date_only)}, "editing", {date_draft}); '
         f'd.save(scope, {json.dumps(ref_march)}, "submitted", {march_draft}, "", "continue"); '
@@ -2308,34 +2368,139 @@ def _edge_r38_date_edit_and_march_continue_from_422(
         f'location.hash = "#manual-" + {json.dumps(ref_date_only)}; return ""; }} '
         f'if (f.elements.merchant.value !== "跨月改日期店" || !f.elements.user_local_date || f.elements.user_local_date.type === "hidden") return ""; '
         f'f.elements.user_local_date.value = "2026-11-02"; f.elements.user_local_date.dispatchEvent(new Event("input", {{bubbles: true}})); '
-        f'f.querySelector("[data-manual-submit]").click(); return "posted_date_only"; }})()',
+        f'return "ready_date_only"; }})()',
     )
-    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    _submit_and_wait_edit(cdp, page, nav_frame_id, port)
     _poll_edge_value(
         cdp, page,
-        f'document.readyState === "complete" && window.TicketboxManualDrafts?.read({json.dumps(ref_date_only)}) === null ? "acked_date" : ""',
+        f'window.TicketboxManualDrafts?.read({json.dumps(ref_date_only)}) === null ? "acked_date" : ""',
     )
-    # R38-A3 / R38-B2: Open March afterSave=continue draft on genuine 22-field 422 page -> reconciles -> enter ONLY 2.30 & save!
     _post_legacy_422_page(cdp, page, nav_frame_id, port, ledger_id)
     _poll_edge_value(
         cdp, page,
         f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
-        f'const err = document.querySelector("[data-manual-error]"); const d = window.TicketboxManualDrafts; '
-        f'if (document.readyState !== "complete" || !f || !err || err.hidden) return ""; '
+        f'const d = window.TicketboxManualDrafts; if (!f || !d) return ""; '
         f'if (!window.__openedMarch422) {{ window.__openedMarch422 = 1; '
         f'f.elements.amount_major.value = "12.00"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
         f'location.hash = "#manual-" + {json.dumps(ref_march)}; return ""; }} '
         f'if (d.read({json.dumps(ref_march)}) !== null || f.dataset.manualDraftState !== "editing") return ""; '
         f'f.elements.amount_major.value = "2.30"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
-        f'f.querySelector("[data-manual-submit]").click(); return "posted_next_230"; }})()',
+        f'return "ready_next_230"; }})()',
     )
-    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
-    _poll_edge_value(cdp, page, 'document.readyState === "complete" ? "done_230" : ""')
+    _submit_and_wait_edit(cdp, page, nav_frame_id, port)
+
+
+def _post_dirty_legacy_422_page(cdp, page, nav_frame_id: str, port: int, ledger_id: str) -> None:
+    new_url = f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
+    nav_clean = page.request("Page.navigate", {"url": new_url})
+    cdp._wait_for_document(page, nav_clean, f"http://127.0.0.1:{port}/web/expenses/new")
+    _poll_edge_value(cdp, page, 'document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing" ? "ok" : ""')
+    page._events.clear()
+    _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        '["time_precision","calendar_revision","user_local_date","source_timezone","source_utc_offset_seconds","accounting_date"]'
+        '.forEach(n => f.querySelectorAll(`[name="${n}"]`).forEach(el => el.remove())); '
+        'window.__pre422 = 1; f.elements.merchant.value = "四月拒绝稿商家"; f.elements.amount_major.value = "not-a-number"; '
+        'f.elements.spent_at.value = "2026-04-02T09:00"; f.submit(); return "posted_dirty_422"; })()',
+    )
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+    _wait_ready_422_page(cdp, page)
+
+
+def _edge_r39_original_handoff_step(
+    cdp, page, port: int, ledger_id: str, cal_rev: int, ref_crlf_rec: str
+) -> str:
+    new_url = f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
+    confirmed_url = f"http://127.0.0.1:{port}/web/confirmed?ledger_id={ledger_id}"
+    nav = page.request("Page.navigate", {"url": new_url})
+    cdp._wait_for_document(page, nav, f"http://127.0.0.1:{port}/web/expenses/new")
+    base_vals = {
+        "amount_major": "26.00", "currency_code": "CNY", "home_currency_code": "CNY",
+        "merchant": "历史CRLF回执店", "category": "餐饮", "spent_at": "2026-11-01T01:30", "note": "meal\ntrain",
+        "time_precision": "instant", "calendar_revision": str(cal_rev), "user_local_date": "2026-11-01",
+        "source_timezone": "America/New_York", "source_utc_offset_seconds": "-14400", "accounting_date": "2026-11-01",
+    }
+    meta_json = _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; if (!f || !d || !window.TicketboxManualOriginal) return ""; '
+        f'if (!window.__r39SeedNeg) {{ window.__r39SeedNeg = 1; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'const file = new File([new Uint8Array([255,216,255,217])], "r39.jpg", {{type: "image/jpeg"}}); '
+        f'window.TicketboxManualOriginal.retain(scope, {json.dumps(ref_crlf_rec)}, file).then(meta => {{ '
+        f'd.save(scope, {json.dumps(ref_crlf_rec)}, "blocked", {{...{json.dumps(base_vals)}, note: "meal\\ntaxi", original_file: meta}}, "conflict"); '
+        f'window.__r39MetaOut = meta; }}); return ""; }} return window.__r39MetaOut || ""; }})()',
+    )
+    cdp._wait_for_document(page, page.request("Page.navigate", {"url": confirmed_url}), f"http://127.0.0.1:{port}/web/confirmed")
+    cdp._wait_for_document(page, page.request("Page.navigate", {"url": f"{new_url}#manual-{ref_crlf_rec}"}), f"http://127.0.0.1:{port}/web/expenses/new")
+    neg_preserved = _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; const att = window.TicketboxAttachmentDrafts?.store; '
+        f'if (!f || !d || !att || f.dataset.manualReconciling || f.dataset.manualDraftState !== "blocked") return ""; '
+        f'if (!window.__r39CheckedNeg) {{ window.__r39CheckedNeg = 1; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'window.TicketboxManualOriginal.read(scope, {json.dumps(ref_crlf_rec)}, {json.dumps(meta_json)}).then(blob => {{ '
+        f'const ok = Boolean(blob) && att.read({json.dumps(ref_crlf_rec)}) === null; '
+        f'localStorage.removeItem(d.key({json.dumps(ref_crlf_rec)})); '
+        f'd.save(scope, {json.dumps(ref_crlf_rec)}, "blocked", {{...{json.dumps(base_vals)}, original_file: {json.dumps(meta_json)}}}, "conflict"); '
+        f'window.__r39NegDone = String(ok); }}); return ""; }} return window.__r39NegDone || ""; }})()',
+    )
+    cdp._wait_for_document(page, page.request("Page.navigate", {"url": confirmed_url}), f"http://127.0.0.1:{port}/web/confirmed")
+    cdp._wait_for_document(page, page.request("Page.navigate", {"url": f"{new_url}#manual-{ref_crlf_rec}"}), f"http://127.0.0.1:{port}/web/expenses/new")
+    return _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; const att = window.TicketboxAttachmentDrafts?.store; '
+        f'if (!f || !d || !att || f.dataset.manualReconciling || d.read({json.dumps(ref_crlf_rec)}) !== null) return ""; '
+        f'const link = document.querySelector("[data-manual-saved-link]"); '
+        f'return JSON.stringify({{ negPreserved: {json.dumps(neg_preserved)} === "true", hasTask: Boolean(att.read({json.dumps(ref_crlf_rec)})), href: link?.getAttribute("href") || "" }}); }})()',
+    )
+
+
+def _edge_r39_legacy_22_continue_and_single_from_422(
+    cdp, page, nav_frame_id: str, port: int, ledger_id: str, ref_22_cont: str, ref_22_single: str
+) -> None:
+    d_cont = json.dumps({
+        "amount_major": "16.00", "currency_code": "CNY", "home_currency_code": "CNY",
+        "merchant": "旧22连记历史店", "category": "餐饮", "spent_at": "2026-03-01T09:00", "note": "",
+    })
+    d_single = json.dumps({
+        "amount_major": "17.00", "currency_code": "CNY", "home_currency_code": "CNY",
+        "merchant": "旧22单笔历史店", "category": "餐饮", "spent_at": "2026-03-01T09:00", "note": "",
+    })
+    _post_dirty_legacy_422_page(cdp, page, nav_frame_id, port, ledger_id)
+    _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; if (!f || !d) return ""; '
+        f'if (!window.__seededR39_22c) {{ window.__seededR39_22c = 1; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'd.save(scope, {json.dumps(ref_22_cont)}, "submitted", {d_cont}, "", "continue"); '
+        f'd.save(scope, {json.dumps(ref_22_single)}, "submitted", {d_single}); '
+        f'f.elements.amount_major.value = "12.00"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'location.hash = "#manual-" + {json.dumps(ref_22_cont)}; return ""; }} '
+        f'if (d.read({json.dumps(ref_22_cont)}) !== null || f.dataset.manualDraftState !== "editing") return ""; '
+        f'f.elements.amount_major.value = "3.40"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'return "ready_340"; }})()',
+    )
+    _submit_and_wait_edit(cdp, page, nav_frame_id, port)
+    _post_dirty_legacy_422_page(cdp, page, nav_frame_id, port, ledger_id)
+    _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; if (!f || !d) return ""; '
+        f'if (!window.__openedR39_22s) {{ window.__openedR39_22s = 1; '
+        f'f.elements.amount_major.value = "12.00"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'location.hash = "#manual-" + {json.dumps(ref_22_single)}; return ""; }} '
+        f'if (d.read({json.dumps(ref_22_single)}) !== null || f.dataset.manualDraftState !== "editing") return ""; '
+        f'f.elements.amount_major.value = "4.50"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'return "ready_450"; }})()',
+    )
+    _submit_and_wait_edit(cdp, page, nav_frame_id, port)
 
 
 def _run_edge_r37_probe(
     edge: str, cdp, profile: Path, port: int, ledger_id: str, cal_rev: int,
-    ref_crlf_rec: str, ref_crlf_ret: str, ref_march: str,
+    ref_crlf_rec: str, ref_crlf_ret: str, ref_march: str, ref_22_cont: str, ref_22_single: str,
 ) -> dict[str, object]:
     profile.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
@@ -2363,7 +2528,11 @@ def _run_edge_r37_probe(
         )
         part_422 = _edge_legacy_422_shelf_actions(cdp, page, frame_id, port, ledger_id, cal_rev)
         _edge_r38_date_edit_and_march_continue_from_422(cdp, page, frame_id, port, ledger_id, cal_rev, ref_march)
-        return {"freshReconciled": fresh_reconciled, **part_crlf, **part_422}
+        orig_handoff = json.loads(_edge_r39_original_handoff_step(cdp, page, port, ledger_id, cal_rev, ref_crlf_rec))
+        _edge_r39_legacy_22_continue_and_single_from_422(
+            cdp, page, frame_id, port, ledger_id, ref_22_cont, ref_22_single
+        )
+        return {"freshReconciled": fresh_reconciled, "origHandoff": orig_handoff, **part_crlf, **part_422}
     finally:
         cdp._stop_edge(proc, page=page, browser_endpoint=browser_ep)
 
@@ -2419,6 +2588,9 @@ def _assert_r37_edge_and_db_outcome(outcome: dict[str, object], ledger_id: str, 
     for key, val in outcome["expectedNycTime"].items():
         assert saved_edit[key] == val, f"{key}: {saved_edit.get(key)} != {val}"
     assert outcome["subAcked"] == "acked_sub"
+    assert outcome["origHandoff"]["negPreserved"] is True
+    assert outcome["origHandoff"]["hasTask"] is True
+    assert f"#attachment-{'9' * 31}1" in outcome["origHandoff"]["href"]
     now_ref = now_utc()
     with SessionLocal() as db:
         rows = db.scalars(select(Expense).where(Expense.tenant_id == ledger_id).order_by(Expense.id.asc())).all()
@@ -2427,10 +2599,14 @@ def _assert_r37_edge_and_db_outcome(outcome: dict[str, object], ledger_id: str, 
             ("历史CRLF回执店", 2600, "meal\r\ntrain"),
             ("历史CRLF重试店", 3100, "meal\r\ntrain"),
             ("三月连记历史店", 1500, ""),
+            ("旧22连记历史店", 1600, ""),
+            ("旧22单笔历史店", 1700, ""),
             ("多行新提交店", 1850, "meal\ntrain"),
             ("纽约重提架店", 6800, "meal\ntrain"),
             ("跨月改日期店", 5100, ""),
             ("三月连记历史店", 230, ""),
+            ("旧22连记历史店", 340, ""),
+            (None, 450, ""),
         ]
         nyc_sub = by_merch["纽约重提架店"]
         assert nyc_sub.draft_idempotency_key == f"{device_id}:{outcome['refSub']}"
@@ -2448,24 +2624,37 @@ def _assert_r37_edge_and_db_outcome(outcome: dict[str, object], ledger_id: str, 
         ]
         assert march_rows[1].accounting_date != date(2026, 3, 1)
         assert abs((march_rows[1].expense_time - now_ref).total_seconds()) < 30
+        cont_22_next = [r for r in rows if r.merchant == "旧22连记历史店" and r.amount_cents == 340][0]
+        assert cont_22_next.time_precision == "instant"
+        assert cont_22_next.source_timezone == "Asia/Shanghai"
+        assert cont_22_next.source_utc_offset_seconds == 28800
+        assert cont_22_next.accounting_date == cont_22_next.user_local_date
+        assert abs((cont_22_next.expense_time - now_ref).total_seconds()) < 30
+        single_450 = [r for r in rows if r.amount_cents == 450][0]
+        assert single_450.merchant is None
+        assert single_450.category == "其他"
+        assert single_450.time_precision == "instant"
+        assert single_450.source_timezone == "Asia/Shanghai"
+        assert single_450.source_utc_offset_seconds == 28800
+        assert single_450.accounting_date == single_450.user_local_date
+        assert abs((single_450.expense_time - now_ref).total_seconds()) < 30
 
 
-def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
-    installed_web: _InstalledWeb, tmp_path: Path
-) -> None:
+def _seed_all_r37_receipts(
+    ledger_id: str, session_token: str,
+    ref_crlf_rec: str, ref_crlf_ret: str, ref_march: str, ref_22_cont: str, ref_22_single: str,
+) -> tuple[int, int]:
     from app.models import AuthToken
     from app.services.identity_service import hash_secret
     from app.services.ledger_calendar_service import current_calendar
 
-    ledger_id = installed_web.shared_ledger_id
-    session_token = _connect_local_session(installed_web, ledger_id=ledger_id, next_url="/web/expenses/new")
-    _assert_r38_json_api_newline_fingerprint_symmetry(installed_web, session_token)
-    ref_crlf_rec, ref_crlf_ret, ref_march = "9" * 31 + "1", "9" * 31 + "2", "9" * 31 + "3"
     with SessionLocal() as db:
         resolve_write_capability(db)
         tok = db.scalar(select(AuthToken).where(AuthToken.token_hash == hash_secret(session_token)))
         assert tok is not None and tok.device_id is not None
-        cal_rev, device_id = current_calendar(db, ledger_id=ledger_id).revision, tok.device_id
+        cal = current_calendar(db, ledger_id=ledger_id)
+        assert cal.timezone_name == "Asia/Shanghai"
+        cal_rev, device_id = cal.revision, tok.device_id
         _seed_prefix_crlf_manual_receipt(
             db, ledger_id=ledger_id, account_id=tok.account_id, device_id=device_id,
             client_ref=ref_crlf_rec, amount_cents=2600, merchant="历史CRLF回执店", cal_rev=cal_rev,
@@ -2478,6 +2667,42 @@ def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
             db, ledger_id=ledger_id, account_id=tok.account_id, device_id=device_id,
             client_ref=ref_march, cal_rev=cal_rev,
         )
+        _seed_legacy_22_manual_receipt(
+            db, ledger_id=ledger_id, account_id=tok.account_id, device_id=device_id,
+            client_ref=ref_22_cont, amount_cents=1600, merchant="旧22连记历史店",
+        )
+        _seed_legacy_22_manual_receipt(
+            db, ledger_id=ledger_id, account_id=tok.account_id, device_id=device_id,
+            client_ref=ref_22_single, amount_cents=1700, merchant="旧22单笔历史店",
+        )
+        return cal_rev, device_id
+
+
+def _serve_and_run_r37_probe(listener, fn) -> dict[str, object]:
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+    thread = threading.Thread(target=lambda: server.run(sockets=[listener]), daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return fn()
+    finally:
+        app.routes[:] = [r for r in app.routes if getattr(r, "path", "") != "/__test_r37_edge_session"]
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
+def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
+    installed_web: _InstalledWeb, tmp_path: Path
+) -> None:
+    from app.config import get_settings
+
+    ledger_id = installed_web.shared_ledger_id
+    session_token = _connect_local_session(installed_web, ledger_id=ledger_id, next_url="/web/expenses/new")
+    _assert_r38_json_api_newline_fingerprint_symmetry(installed_web, session_token)
+    ref_crlf_rec, ref_crlf_ret, ref_march = "9" * 31 + "1", "9" * 31 + "2", "9" * 31 + "3"
+    ref_22_cont, ref_22_single = "9" * 31 + "4", "9" * 31 + "5"
     edge, cdp = browser_runtime._discover_database_browser(), browser_runtime._edge_cdp()
     initial_path = f"/web/expenses/new?ledger_id={ledger_id}"
     with socket.socket() as listener:
@@ -2491,21 +2716,22 @@ def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
             return resp
 
         with (
-            patch.dict(os.environ, {"XPJ_EXTRA_LOOPBACK_HOSTS": f"127.0.0.1:{port}"}),
+            patch.dict(os.environ, {"XPJ_EXTRA_LOOPBACK_HOSTS": f"127.0.0.1:{port}", "OCR_DEFAULT_TIMEZONE": "UTC"}),
             patch("app.main.start_fx_rate_scheduler", return_value=None),
         ):
-            server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
-            thread = threading.Thread(target=lambda: server.run(sockets=[listener]), daemon=True)
-            thread.start()
+            get_settings.cache_clear()
             try:
-                deadline = time.monotonic() + 10
-                while not server.started and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                outcome = _run_edge_r37_probe(
-                    edge, cdp, tmp_path / "edge-r37", port, ledger_id, cal_rev, ref_crlf_rec, ref_crlf_ret, ref_march
+                assert get_settings().ocr_default_timezone == "UTC"
+                cal_rev, device_id = _seed_all_r37_receipts(
+                    ledger_id, session_token, ref_crlf_rec, ref_crlf_ret, ref_march, ref_22_cont, ref_22_single
+                )
+                outcome = _serve_and_run_r37_probe(
+                    listener,
+                    lambda: _run_edge_r37_probe(
+                        edge, cdp, tmp_path / "edge-r37", port, ledger_id, cal_rev,
+                        ref_crlf_rec, ref_crlf_ret, ref_march, ref_22_cont, ref_22_single,
+                    ),
                 )
             finally:
-                app.routes[:] = [r for r in app.routes if getattr(r, "path", "") != "/__test_r37_edge_session"]
-                server.should_exit = True
-                thread.join(timeout=5)
+                get_settings.cache_clear()
     _assert_r37_edge_and_db_outcome(outcome, ledger_id, device_id)

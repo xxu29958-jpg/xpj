@@ -51,6 +51,7 @@ from app.routes._web_manual_continue import (
     manual_continue_error_json,
     manual_continue_success_response,
     post_create_return_fields,
+    recurring_commitment_values,
     request_origin_length,
     resolve_manual_category_choice,
     submitted_manual_values,
@@ -105,6 +106,18 @@ def _fresh_manual_time_form_if_available(db: Session, selected_id: str) -> dict[
     vals = time_form_values(SimpleNamespace(expense_time=now_utc().replace(microsecond=0)), rule)
     vals["accounting_date"] = ""
     return time_form_projection(vals)
+
+
+def _clean_single_save_defaults(
+    db: Session, *, selected_id: str, home_currency: str, return_context: ExpenseReturnContext
+) -> dict[str, str]:
+    rec = recurring_commitment_values(db, selected_id, return_context)
+    return {
+        "currency_code": rec.get("currency_code") or home_currency,
+        "home_currency_code": home_currency,
+        "merchant": rec.get("merchant") or "",
+        "category": rec.get("category") or "其他",
+    }
 
 
 def _reconstruct_saved_manual_payload(
@@ -335,6 +348,16 @@ def _render_manual_expense_result(
                 request_fingerprint=stored_fp,
                 funding_accounts=funding_options(db, auth) if not return_to_draft else None,
                 time_form=_fresh_manual_time_form_if_available(db, selected_id) if not return_to_draft else None,
+                initial_values=(
+                    _clean_single_save_defaults(
+                        db,
+                        selected_id=selected_id,
+                        home_currency=context["home_currency_code"],
+                        return_context=ExpenseReturnContext(**settled_origin),
+                    )
+                    if not return_to_draft
+                    else None
+                ),
             )
             if receipt
             else None
@@ -427,6 +450,9 @@ def _manual_expense_context(
     fresh_time_values["accounting_date"] = ""
     fresh_time_form = time_form_projection(fresh_time_values)
     context["fresh_time_form"] = fresh_time_form
+    context["clean_initial_defaults"] = _clean_single_save_defaults(
+        db, selected_id=selected_id, home_currency=home, return_context=return_context or ExpenseReturnContext()
+    )
     if draft_result:
         time_values = submitted_time_form_values(current_values, wall_time_field="spent_at")
         context["time_form"] = time_form_projection(time_values) if time_values is not None else None
