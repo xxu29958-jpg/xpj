@@ -371,7 +371,25 @@
     return record.phase === "submitted" || record.phase === "blocked";
   }
 
+  function ensureNativeAfterSaveInput(afterSave) {
+    let field = form.elements.namedItem("after_save");
+    if (!afterSave) {
+      if (field && field.tagName === "INPUT") field.disabled = true;
+      return;
+    }
+    if (!field || field.tagName !== "INPUT") {
+      if (typeof form.appendChild !== "function") return;
+      field = document.createElement("input");
+      field.type = "hidden";
+      field.name = "after_save";
+      form.appendChild(field);
+    }
+    field.disabled = false;
+    field.value = "continue";
+  }
+
   function resetToNextDraft(nextValues, nextRef, nextUrl) {
+    ensureNativeAfterSaveInput("");
     showValues(nextValues);
     retained = false;
     if (nextUrl) {
@@ -1055,25 +1073,34 @@
     }
   });
 
+  function resolveSubmittedRetryRecord() {
+    if (phase !== "submitted") return null;
+    const record = drafts.read(currentRef);
+    if (!record || !drafts.matches(record.scope, scope)) throw Error("draft_missing");
+    showValues(record.values);
+    return record;
+  }
+
+  function resolveSubmitContinueIntent(event, existingRecord) {
+    if (existingRecord) return existingRecord.afterSave === "continue";
+    return Boolean(continueSubmit && event.submitter === continueSubmit);
+  }
+
   form.addEventListener("submit", function (event) {
     if (!held || phase === "blocked" || posting || selecting || selectionFailed) {
       event.preventDefault();
       return;
     }
-    const wantsContinue = phase === "editing" && continueSubmit && event.submitter === continueSubmit &&
-      typeof window.fetch === "function" && typeof window.FormData === "function";
     try {
-      if (wantsContinue) {
+      const existingRecord = resolveSubmittedRetryRecord();
+      const continueIntent = resolveSubmitContinueIntent(event, existingRecord);
+      if (continueIntent && typeof window.fetch === "function" && typeof window.FormData === "function") {
         event.preventDefault();
         void submitAndContinue();
         return;
       }
-      if (phase === "submitted") {
-        const record = drafts.read(currentRef);
-        if (!record || !drafts.matches(record.scope, scope)) throw Error("draft_missing");
-        showValues(record.values);
-      }
-      const nativeAfterSave = continueSubmit && event.submitter === continueSubmit ? "continue" : "";
+      const nativeAfterSave = continueIntent ? "continue" : "";
+      ensureNativeAfterSaveInput(nativeAfterSave);
       persist("submitted", nativeAfterSave);
       phase = "submitted";
       posting = true;

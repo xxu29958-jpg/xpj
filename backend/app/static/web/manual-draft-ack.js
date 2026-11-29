@@ -105,8 +105,9 @@
   }
 
   function syncResultDetailHref(detailHref) {
-    if (!detailHref || !surfaceRoot) return;
-    applyElementAttr("[data-manual-result-detail]", el => { el.href = detailHref; });
+    if (!detailHref || !surfaceRoot || typeof surfaceRoot.querySelector !== "function") return;
+    const detailEl = surfaceRoot.querySelector("[data-manual-result-detail]");
+    if (detailEl) detailEl.href = detailHref;
   }
 
   function applyResultSurface(cfg) {
@@ -258,9 +259,9 @@
   }
 
   function readVerifiedDetailHref(doc) {
-    if (!doc.querySelector) return "";
-    const node = doc.querySelector("[data-manual-result-detail]") ||
-      (doc.querySelector("[data-manual-result-surface]") ? doc.querySelector("a.product-entry[href*='/web/expenses/']") : null);
+    if (!doc || typeof doc.querySelector !== "function") return "";
+    const root = doc.querySelector("[data-manual-result-surface]") || doc;
+    const node = root && typeof root.querySelector === "function" ? root.querySelector("[data-manual-result-detail]") : null;
     return node && typeof node.getAttribute === "function" ? (node.getAttribute("href") || "") : "";
   }
 

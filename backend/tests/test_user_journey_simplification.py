@@ -1608,9 +1608,45 @@ def _edge_recurring_continue_steps(
     }
 
 
+def _edge_manual_continue_retry_step(cdp, page) -> dict[str, object]:
+    # R33-B1: Submit continue bill with lost reply -> click visible primary "继续原提交" ([data-manual-submit]) ->
+    # replays idempotent continue in-place (1 DB row, 1 debit) instead of single-save redirect!
+    ref_retry = _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
+        'set("merchant", "手动重试连记店"); set("amount_major", "22.00"); set("category", "餐饮"); '
+        'const ref = f.elements.client_ref.value; const orig = window.fetch.bind(window); let dropOnce = true; '
+        'window.fetch = async (u, init) => { const r = await orig(u, init); '
+        'if (dropOnce && String(u).endsWith("/web/expenses/new") && init?.method === "POST") { '
+        'dropOnce = false; await r.text(); window.__lostRetry2b = true; throw new TypeError("lost_once_2b"); } '
+        'return r; }; '
+        'f.querySelector("button[data-manual-next-entry]").click(); return ref; })()',
+    )
+    _poll_edge_value(
+        cdp, page,
+        'window.__lostRetry2b && document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "submitted" && '
+        'document.querySelector("[data-manual-submit]") && !document.querySelector("[data-manual-submit]").disabled ? "retry_ready" : ""',
+    )
+    cdp._evaluate_script(page, 'document.querySelector("[data-manual-submit]").click(); "clicked_manual_retry"')
+    return json.loads(_poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const b = document.querySelector("[data-manual-saved-banner]"); '
+        f'if (!f || f.dataset.manualDraftState !== "editing" || !b || b.hidden || window.TicketboxManualDrafts.read({json.dumps(ref_retry)}) !== null) return ""; '
+        f'const parts = JSON.parse(f.elements.funding_json.value || "[]"); '
+        f'return JSON.stringify({{ path: location.pathname, merchant: f.elements.merchant.value, '
+        f'category: f.elements.category.value, amount: f.elements.amount_major.value, '
+        f'carriedAcct: parts[0]?.account_public_id || "", carriedRowVer: parts[0]?.account_row_version || 0, '
+        f'paymentInput: f.elements.return_payment_expense_id?.value || "" }}); }})()',
+    ))
+
+
 def _edge_recurring_result_and_single_save_steps(
-    cdp, page, nav_frame_id: str, port: int, ledger_id: str, series_id: str, p2_id_hint: str
+    cdp, page, nav_frame_id: str, port: int, ledger_id: str, series_id: str
 ) -> dict[str, object]:
+    manual_retry_2b = _edge_manual_continue_retry_step(cdp, page)
+    p2b_id_hint = str(manual_retry_2b["paymentInput"])
     # 3) R31-A1 + R32-E1: WITHOUT touching funding picker, submit Bill 3 (long note) -> result POST -> return to occurrence!
     _poll_edge_value(
         cdp, page,
@@ -1647,7 +1683,7 @@ def _edge_recurring_result_and_single_save_steps(
     single_open = (
         f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
         f"&return_to=recurring_occurrence&return_recurring_public_id={series_id}"
-        f"&return_month=2026-08&return_payment_expense_id={p2_id_hint}"
+        f"&return_month=2026-08&return_payment_expense_id={p2b_id_hint}"
     )
     nav4 = page.request("Page.navigate", {"url": single_open})
     cdp._wait_for_document(page, nav4, f"http://127.0.0.1:{port}/web/expenses/new")
@@ -1703,7 +1739,7 @@ def _edge_recurring_result_and_single_save_steps(
     assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
     funding_landed_path = _poll_edge_value(cdp, page, 'location.pathname.endsWith("/funding") ? location.pathname : ""')
     return {
-        "result3": result_3, "occurrenceSnap": occurrence_snap,
+        "manualRetry2b": manual_retry_2b, "result3": result_3, "occurrenceSnap": occurrence_snap,
         "afterReload4": after_reload_4, "fundingLandedPath": funding_landed_path,
     }
 
@@ -1732,9 +1768,7 @@ def _run_edge_recurring_reload_and_reconcile_probe(
         cdp._wait_for_document(page, nav, f"http://127.0.0.1:{port}/web/expenses/new")
         frame_id = str(nav["frameId"])
         part_a = _edge_recurring_continue_steps(cdp, page, frame_id, port, ledger_id, series_id, fund_pub)
-        part_b = _edge_recurring_result_and_single_save_steps(
-            cdp, page, frame_id, port, ledger_id, series_id, str(part_a["afterReload2"]["paymentInput"])
-        )
+        part_b = _edge_recurring_result_and_single_save_steps(cdp, page, frame_id, port, ledger_id, series_id)
         return {**part_a, **part_b}
     finally:
         cdp._stop_edge(proc, page=page, browser_endpoint=browser_ep)
@@ -1838,28 +1872,30 @@ def test_j3_real_edge_recurring_continue_reload_and_lost_ack_reconcile(
     with SessionLocal() as db:
         rows = db.scalars(select(Expense).where(Expense.tenant_id == ledger_id).order_by(Expense.id.asc())).all()
         assert [(r.merchant, r.amount_cents) for r in rows] == [
-            ("实际门店", 1200), ("第二笔门店", 3500), ("第三笔长备注店", 4800),
-            ("第四笔普通丢包店", 1500), ("第五笔详情页店", 1900),
+            ("实际门店", 1200), ("第二笔门店", 3500), ("手动重试连记店", 2200),
+            ("第三笔长备注店", 4800), ("第四笔普通丢包店", 1500), ("第五笔详情页店", 1900),
         ]
-        p1_id, p2_id, p3_id, p4_id, p5_id = [str(r.id) for r in rows]
-        # R32-E1: Verify ExpenseFunding + AccountMovement + account_balance prove p1/p2/p3 actually debited fund_id!
+        p1_id, p2_id, p2b_id, p3_id, p4_id, p5_id = [str(r.id) for r in rows]
+        # R32-E1 + R33-B1: Verify ExpenseFunding + AccountMovement + account_balance prove each continued bill
+        # (including manually retried p2b) debited fund_id ONCE!
         funding_rows = db.scalars(
             select(ExpenseFunding).where(ExpenseFunding.tenant_id == ledger_id).order_by(ExpenseFunding.expense_id.asc())
         ).all()
         assert [(f.expense_id, f.account_id, f.expense_amount_minor, f.account_amount_minor) for f in funding_rows] == [
             (rows[0].id, fund_id, 1200, 1200),
             (rows[1].id, fund_id, 3500, 3500),
-            (rows[2].id, fund_id, 4800, 4800),
+            (rows[2].id, fund_id, 2200, 2200),
+            (rows[3].id, fund_id, 4800, 4800),
         ]
         movements = db.scalars(
             select(AccountMovement).where(AccountMovement.account_id == fund_id).order_by(AccountMovement.id.asc())
         ).all()
         assert [(m.kind, m.amount_minor) for m in movements] == [
-            ("opening", 90_000), ("expense", -1200), ("expense", -3500), ("expense", -4800),
+            ("opening", 90_000), ("expense", -1200), ("expense", -3500), ("expense", -2200), ("expense", -4800),
         ]
         refreshed_fund = db.get(FinancialAccount, fund_id)
-        assert refreshed_fund is not None and refreshed_fund.row_version == 4
-        assert account_balance(db, refreshed_fund) == 90_000 - (1200 + 3500 + 4800)
+        assert refreshed_fund is not None and refreshed_fund.row_version == 5
+        assert account_balance(db, refreshed_fund) == 90_000 - (1200 + 3500 + 2200 + 4800)
 
     assert outcome["initSnap"] == "海外订阅|20.00|USD"
     assert outcome["p1"] == p1_id
@@ -1885,6 +1921,13 @@ def test_j3_real_edge_recurring_continue_reload_and_lost_ack_reconcile(
     assert outcome["afterReload2"]["carriedAcctAmt"] == ""
     assert outcome["afterReload2"]["paymentInput"] == p2_id
     assert f"payment_id={p2_id}" in outcome["afterReload2"]["returnHref"]
+    assert outcome["manualRetry2b"]["path"] == "/web/expenses/new"
+    assert outcome["manualRetry2b"]["merchant"] == "手动重试连记店"
+    assert outcome["manualRetry2b"]["category"] == "餐饮"
+    assert outcome["manualRetry2b"]["amount"] == ""
+    assert outcome["manualRetry2b"]["carriedAcct"] == fund_pub
+    assert outcome["manualRetry2b"]["carriedRowVer"] == 4
+    assert outcome["manualRetry2b"]["paymentInput"] == p2b_id
     assert f"payment_id={p3_id}" in outcome["result3"]["primaryHref"]
     assert f"payment_id={p3_id}" in outcome["result3"]["topbarHref"]
     assert f"return_payment_expense_id={p3_id}" in outcome["result3"]["detailHref"]

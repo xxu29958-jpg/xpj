@@ -2300,10 +2300,150 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(fundingEntry.href, "/web/expenses/42/funding?ledger_id=ldg");
   }
 
+  async function verifyRound33ManualRetryAndScopedSurfaceParity() {
+    // R33-B1 (a): Clicking primary "继续原提交" after lost-reply continue replays idempotent JSON continue
+    // instead of falling back to single-save redirect:
+    const hRetry = makeManualHarness({});
+    await flush();
+    const refRetry = hRetry.elements.client_ref.value;
+    hRetry.elements.merchant.value = "连记重试茶馆";
+    hRetry.elements.amount_major.value = "22.00";
+    hRetry.elements.category.value = "餐饮";
+    let fetchCalls = 0;
+    let lastAfterSave = "";
+    const nextRefFromRetry = "f".repeat(32);
+    hRetry.window.FormData = class {
+      constructor() { this.map = new Map([["client_ref", refRetry]]); }
+      set(k, v) { this.map.set(k, String(v)); }
+      get(k) { return this.map.get(k); }
+    };
+    hRetry.window.fetch = async (_u, init) => {
+      fetchCalls += 1;
+      lastAfterSave = init?.body?.get("after_save") || "";
+      if (fetchCalls === 1) throw new TypeError("lost_continue_reply");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ack: { clientRef: refRetry, scope: hRetry.scope, originalTarget: { expenseId: 88, rowVersion: 1 } },
+          next_client_ref: nextRefFromRetry,
+          continue_href: "/web/expenses/new?ledger_id=ldg&carried_currency=CNY&carried_merchant=%E8%BF%9E%E8%AE%B0%E9%87%8D%E8%AF%95%E8%8C%B6%E9%A6%86",
+          return_href: "/web/confirmed?ledger_id=ldg",
+          return_payment_expense_id: "",
+          spent_at: "2026-10-08T12:05",
+          user_local_date: "2026-10-08",
+          time_form: null,
+          funding_accounts: [],
+          recent_merchants: [],
+          saved_summary: "22.00 CNY · 连记重试茶馆",
+          detail_href: "/web/expenses/88/edit?ledger_id=ldg",
+        }),
+      };
+    };
+    hRetry.window.history = { replaceState() {} };
+    hRetry.window.setTimeout = fn => fn();
+    const firstEv = { submitter: hRetry.continueBtn, preventDefault() { this.prevented = true; } };
+    hRetry.form.listeners.submit(firstEv);
+    await flush();
+    assert.equal(firstEv.prevented, true);
+    assert.equal(hRetry.form.dataset.manualDraftState, "submitted");
+    assert.equal(hRetry.continueBtn.hidden, true);
+    assert.equal(hRetry.window.TicketboxManualDrafts.read(refRetry).afterSave, "continue");
+
+    const retryEv = { submitter: hRetry.submit, preventDefault() { this.prevented = true; } };
+    hRetry.form.listeners.submit(retryEv);
+    await flush();
+    assert.equal(retryEv.prevented, true);
+    assert.equal(fetchCalls, 2);
+    assert.equal(lastAfterSave, "continue");
+    assert.equal(hRetry.window.TicketboxManualDrafts.read(refRetry), null);
+    assert.equal(hRetry.elements.client_ref.value, nextRefFromRetry);
+    assert.equal(hRetry.elements.merchant.value, "连记重试茶馆");
+    assert.equal(hRetry.elements.amount_major.value, "");
+    assert.equal(hRetry.savedBanner.hidden, false);
+
+    // R33-B1 (b): Native fallback (when fetch is unavailable) injects hidden after_save=continue ONLY for continue drafts:
+    delete hRetry.window.fetch;
+    let appendedInput = null;
+    hRetry.form.appendChild = node => { hRetry.elements[node.name] = node; appendedInput = node; };
+    const refNativeCont = "9".repeat(32);
+    hRetry.window.TicketboxManualDrafts.save(hRetry.scope, refNativeCont, "submitted", {
+      amount_major: "15.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "无Fetch连记店", category: "购物", spent_at: "2026-10-08T13:00", note: "",
+    }, "", "continue");
+    hRetry.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refNativeCont;
+    hRetry.window.location.hash = "#manual-" + refNativeCont;
+    hRetry.window.listeners.hashchange();
+    await flush();
+    const nativeRetryEv = { submitter: hRetry.submit, preventDefault() { this.prevented = true; } };
+    hRetry.form.listeners.submit(nativeRetryEv);
+    assert.equal(Boolean(nativeRetryEv.prevented), false);
+    assert.ok(appendedInput && appendedInput.name === "after_save" && appendedInput.value === "continue" && !appendedInput.disabled);
+
+    // R33-B2: syncResultDetailHref queries strictly inside surfaceRoot, leaving outside [data-manual-result-detail] untouched:
+    const refScoped = "8".repeat(32);
+    const hScoped = makeManualHarness({ skipAutoMount: true });
+    hScoped.window.TicketboxManualDrafts.save(hScoped.scope, refScoped, "submitted", {
+      amount_major: "31.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "容器边界店", category: "餐饮", spent_at: "2026-10-08T14:00", note: "",
+    });
+    const scopedSerialized = JSON.stringify(hScoped.window.TicketboxManualDrafts.read(refScoped).values);
+    const outsideDetail = { href: "/outside/must-stay-untouched" };
+    const insideDetail = { href: "/web/expenses/41/edit?ledger_id=ldg" };
+    const surfaceNode = {
+      dataset: {},
+      querySelector: sel => (sel === "[data-manual-result-detail]" ? insideDetail : null),
+    };
+    const headingNode = { textContent: "当前草稿尚未核实保存结果" };
+    const markNode = { hidden: true };
+    const primaryNode = { href: "/web/confirmed", textContent: "返回原稿", classList: { toggle() {} } };
+    const scopedAck = { getAttribute: () => JSON.stringify({ clientRef: refScoped, scope: hScoped.scope }), querySelector: () => null };
+    const scopedCheck = { getAttribute: () => JSON.stringify({ status: "unproven", verifyHref: "https://ticketbox.test/web/expenses/new/result?ledger_id=ldg", checkedValues: "" }) };
+    vm.runInNewContext(ackSrc, {
+      window: {
+        ...hScoped.window,
+        DOMParser: class {
+          parseFromString() {
+            const innerCheck = { getAttribute: () => JSON.stringify({ status: "matched", checkedValues: scopedSerialized, returnHref: "/web/confirmed?ledger_id=ldg" }) };
+            const innerDetail = { getAttribute: () => "/web/expenses/99/edit?ledger_id=ldg" };
+            const innerSurface = { querySelector: sel => (sel === "[data-manual-result-detail]" ? innerDetail : null) };
+            return {
+              querySelector: sel => (
+                sel === "[data-manual-receipt-check]" ? innerCheck :
+                sel === "[data-manual-result-surface]" ? innerSurface :
+                sel === "[data-manual-result-detail]" ? { getAttribute: () => "/wrong/outside" } : null
+              ),
+            };
+          }
+        },
+        fetch: async () => ({ ok: true, status: 200, text: async () => "<section></section>" }),
+        TicketboxManualOriginal: { handoff: async () => "" },
+        TicketboxDraftFiles: { remove: async () => {} },
+      },
+      document: {
+        querySelector: sel => {
+          if (sel === "[data-manual-draft-ack]") return scopedAck;
+          if (sel === "[data-manual-receipt-check]") return scopedCheck;
+          if (sel === "[data-manual-result-surface]") return surfaceNode;
+          if (sel === "[data-manual-result-heading]") return headingNode;
+          if (sel === "[data-manual-result-mark]") return markNode;
+          if (sel === "[data-manual-result-primary-action]") return primaryNode;
+          if (sel === "[data-manual-result-detail]") return outsideDetail;
+          return null;
+        },
+      },
+      URL,
+    });
+    await flush();
+    assert.equal(outsideDetail.href, "/outside/must-stay-untouched");
+    assert.equal(insideDetail.href, "/web/expenses/99/edit?ledger_id=ldg");
+  }
+
   await verifyRound11CategoryInvariants();
   await verifyConflictedDraftNeverAutoDeletes();
   const reconciledContinueUrl = await verifyRecurringLostAckReconcileParity();
   await verifyRound32FactSurfaceAndReopenParity(reconciledContinueUrl);
+  await verifyRound33ManualRetryAndScopedSurfaceParity();
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;
