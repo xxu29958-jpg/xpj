@@ -1497,3 +1497,193 @@ def test_j3_real_edge_legacy_cross_currency_draft_sanitizes_after_web_lock_unloc
         movements = db.scalars(select(AccountMovement).where(AccountMovement.account_id == fund_id)).all()
         assert expenses == []
         assert len(movements) == 1 and movements[0].kind == "opening"
+
+
+def _poll_edge_value(cdp, page, expr: str) -> str:
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        ev = cdp._evaluate_script(page, expr)
+        if isinstance(ev, dict) and ev.get("value") not in (None, False, ""):
+            return str(ev["value"])
+        time.sleep(0.03)
+    raise AssertionError(f"Timed out: {expr}")
+
+
+def _run_edge_recurring_reload_and_reconcile_probe(
+    edge: str, cdp, profile: Path, port: int, ledger_id: str, series_id: str
+) -> dict[str, object]:
+    profile.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [
+            edge, "--headless=new", "--window-size=1440,900", "--disable-background-networking",
+            "--disable-gpu", "--no-first-run", "--remote-allow-origins=*", "--remote-debugging-port=0",
+            f"--user-data-dir={profile}", "about:blank",
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    page = browser_ep = None
+    try:
+        dt_port, browser_path = cdp._wait_for_devtools(profile, proc)
+        browser_ep = f"ws://127.0.0.1:{dt_port}{browser_path}"
+        page = cdp._WebSocket(cdp._page_websocket(dt_port))
+        page.request("Page.enable")
+        page.request("Page.setLifecycleEventsEnabled", {"enabled": True})
+        nav = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/__test_j3_recurring_edge_session"})
+        cdp._wait_for_document(page, nav, f"http://127.0.0.1:{port}/web/expenses/new")
+
+        # 1) R30-E1: Initial planned prefill -> inline JSON continue -> immediate Page.reload BEFORE typing in 2nd bill!
+        init_snap = _poll_edge_value(
+            cdp, page,
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'if (f?.dataset.manualDraftState !== "editing") return ""; '
+            'return [f.elements.merchant.value, f.elements.amount_major.value, f.elements.currency_code.value].join("|"); })()',
+        )
+        cdp._evaluate_script(
+            page,
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
+            'set("merchant", "实际门店"); set("currency_code", "CNY"); set("amount_major", "12.00"); set("category", "通勤"); '
+            'f.querySelector("button[data-manual-next-entry]").click(); return "sent_1"; })()',
+        )
+        p1 = _poll_edge_value(
+            cdp, page,
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const b = document.querySelector("[data-manual-saved-banner]"); '
+            'const pid = f?.elements.return_payment_expense_id?.value || ""; '
+            'if (f?.dataset.manualDraftState !== "editing" || !b || b.hidden || !pid) return ""; '
+            'window.__preRecurringReload = 1; return pid; })()',
+        )
+        page.request("Page.reload", {"ignoreCache": True})
+        assert page.wait_for_document(str(nav["frameId"]), f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+        after_reload_1 = json.loads(_poll_edge_value(
+            cdp, page,
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const a = document.querySelector("[data-task-return-label]")?.closest("a"); '
+            'if (window.__preRecurringReload !== undefined || f?.dataset.manualDraftState !== "editing") return ""; '
+            'return JSON.stringify({ merchant: f.elements.merchant.value, currency: f.elements.currency_code.value, '
+            'category: f.elements.category.value, amount: f.elements.amount_major.value, '
+            'paymentInput: f.elements.return_payment_expense_id?.value || "", returnHref: a?.getAttribute("href") || "" }); })()',
+        ))
+
+        # 2) R30-A1 + R30-B1: Submit 2nd bill ("第二笔门店 / 35.00 CNY / 办公") with lost reply after server commits,
+        # then reopen #manual-<ref2> with stale return_payment_expense_id=p1 and verify reconciliation updates to p2!
+        ref2 = _poll_edge_value(
+            cdp, page,
+            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+            'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
+            'set("merchant", "第二笔门店"); set("amount_major", "35.00"); set("category", "办公"); '
+            'const ref = f.elements.client_ref.value; const orig = window.fetch.bind(window); '
+            'window.fetch = async (u, init) => { const r = await orig(u, init); '
+            'if (String(u).endsWith("/web/expenses/new") && init?.method === "POST") { await r.text(); window.__lost2 = true; throw new TypeError("lost_reply_2"); } '
+            'return r; }; '
+            'f.querySelector("button[data-manual-next-entry]").click(); return ref; })()',
+        )
+        _poll_edge_value(cdp, page, 'window.__lost2 && document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "submitted" ? "lost_ok" : ""')
+        bounce = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/web/confirmed?ledger_id={ledger_id}"})
+        cdp._wait_for_document(page, bounce, f"http://127.0.0.1:{port}/web/confirmed")
+        reopen_url = (
+            f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
+            f"&return_to=recurring_occurrence&return_recurring_public_id={series_id}"
+            f"&return_month=2026-08&return_payment_expense_id={p1}#manual-{ref2}"
+        )
+        nav2 = page.request("Page.navigate", {"url": reopen_url})
+        cdp._wait_for_document(page, nav2, f"http://127.0.0.1:{port}/web/expenses/new")
+        after_reconcile_2 = json.loads(_poll_edge_value(
+            cdp, page,
+            f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+            f'const b = document.querySelector("[data-manual-saved-banner]"); '
+            f'const a = document.querySelector("[data-task-return-label]")?.closest("a"); '
+            f'if (!f || f.dataset.manualDraftState !== "editing" || !b || b.hidden || window.TicketboxManualDrafts.read({json.dumps(ref2)}) !== null) return ""; '
+            f'return JSON.stringify({{ merchant: f.elements.merchant.value, currency: f.elements.currency_code.value, '
+            f'category: f.elements.category.value, amount: f.elements.amount_major.value, '
+            f'paymentInput: f.elements.return_payment_expense_id?.value || "", returnHref: a?.getAttribute("href") || "" }}); }})()',
+        ))
+        cdp._evaluate_script(page, 'document.querySelector("[data-task-return-label]").closest("a").click(); "clicked_return"')
+        assert page.wait_for_document(
+            str(nav["frameId"]), f"http://127.0.0.1:{port}/web/recurring/{series_id}/occurrence", timeout=10.0
+        )
+        occurrence_snap = _poll_edge_value(
+            cdp, page,
+            'document.readyState === "complete" ? (location.search + "|" + String(document.body.textContent.includes("第二笔门店"))) : ""',
+        )
+        return {
+            "initSnap": init_snap, "p1": p1, "afterReload1": after_reload_1,
+            "afterReconcile2": after_reconcile_2, "occurrenceSnap": occurrence_snap,
+        }
+    finally:
+        cdp._stop_edge(proc, page=page, browser_endpoint=browser_ep)
+
+
+def test_j3_real_edge_recurring_continue_reload_and_lost_ack_reconcile(
+    installed_web: _InstalledWeb, tmp_path: Path
+) -> None:
+    from uuid import uuid4 as _uuid4
+
+    from tests._runtime_protocol import current_protocol_headers
+
+    ledger_id = installed_web.shared_ledger_id
+    session_token = _connect_local_session(installed_web, ledger_id=ledger_id, next_url="/web/expenses/new")
+    api_headers = current_protocol_headers({"Authorization": f"Bearer {session_token}"})
+    series_resp = installed_web.browser.post(
+        "/api/recurring/items",
+        headers={**api_headers, "Idempotency-Key": str(_uuid4())},
+        json={"home_currency_code": "USD", "merchant": "海外订阅", "baseline_amount_cents": 2000, "next_expected_date": "2026-08-15"},
+    )
+    assert series_resp.status_code == 201, series_resp.text
+    series_id = series_resp.json()["public_id"]
+
+    edge = browser_runtime._discover_database_browser()
+    cdp = browser_runtime._edge_cdp()
+    initial_path = f"/web/expenses/new?ledger_id={ledger_id}&return_to=recurring_occurrence&return_recurring_public_id={series_id}&return_month=2026-08"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+        @app.get("/__test_j3_recurring_edge_session")
+        def _test_recurring_edge_session():
+            resp = Response(status_code=303, headers={"Location": initial_path})
+            set_session_cookie(resp, session_token)
+            return resp
+
+        with (
+            patch.dict(os.environ, {"XPJ_EXTRA_LOOPBACK_HOSTS": f"127.0.0.1:{port}"}),
+            patch("app.main.start_fx_rate_scheduler", return_value=None),
+        ):
+            server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+            thread = threading.Thread(target=lambda: server.run(sockets=[listener]), daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 10
+                while not server.started and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                outcome = _run_edge_recurring_reload_and_reconcile_probe(
+                    edge, cdp, tmp_path / "edge-j3-rec", port, ledger_id, series_id
+                )
+            finally:
+                app.routes[:] = [r for r in app.routes if getattr(r, "path", "") != "/__test_j3_recurring_edge_session"]
+                server.should_exit = True
+                thread.join(timeout=5)
+
+    with SessionLocal() as db:
+        rows = db.scalars(select(Expense).where(Expense.tenant_id == ledger_id).order_by(Expense.id.asc())).all()
+        assert [(r.merchant, r.amount_cents) for r in rows] == [("实际门店", 1200), ("第二笔门店", 3500)]
+        p1_id, p2_id = str(rows[0].id), str(rows[1].id)
+
+    assert outcome["initSnap"] == "海外订阅|20.00|USD"
+    assert outcome["p1"] == p1_id
+    assert outcome["afterReload1"]["merchant"] == "实际门店"
+    assert outcome["afterReload1"]["currency"] == "CNY"
+    assert outcome["afterReload1"]["category"] == "通勤"
+    assert outcome["afterReload1"]["amount"] == ""
+    assert outcome["afterReload1"]["paymentInput"] == p1_id
+    assert f"payment_id={p1_id}" in outcome["afterReload1"]["returnHref"]
+    assert outcome["afterReconcile2"]["merchant"] == "第二笔门店"
+    assert outcome["afterReconcile2"]["currency"] == "CNY"
+    assert outcome["afterReconcile2"]["category"] == "办公"
+    assert outcome["afterReconcile2"]["amount"] == ""
+    assert outcome["afterReconcile2"]["paymentInput"] == p2_id
+    assert f"payment_id={p2_id}" in outcome["afterReconcile2"]["returnHref"]
+    assert f"payment_id={p1_id}" not in outcome["afterReconcile2"]["returnHref"]
+    assert f"payment_id={p2_id}" in outcome["occurrenceSnap"]
+    assert outcome["occurrenceSnap"].endswith("|true")

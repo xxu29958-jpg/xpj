@@ -343,10 +343,21 @@ class ExpenseRepository internal constructor(
         core.ledgerRequestGuard.captureLogicalBinding()
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    internal fun observeNextPendingId(binding: LogicalSessionBinding, confirmedId: Long): Flow<Long?> =
+    internal fun observeNextPendingId(
+        binding: LogicalSessionBinding,
+        confirmedId: Long,
+        scopedBatchIds: List<Long> = emptyList(),
+    ): Flow<Long?> =
         observeLedgerAccess().flatMapLatest { access ->
-            if (access?.binding == binding) core.expenseDao.observeNextPendingId(binding.ledgerId, confirmedId)
-            else flowOf(null)
+            if (access?.binding == binding) {
+                val filterByBatch = scopedBatchIds.isNotEmpty()
+                core.expenseDao.observeNextPendingId(
+                    binding.ledgerId,
+                    confirmedId,
+                    filterByBatch = filterByBatch,
+                    batchIds = scopedBatchIds.ifEmpty { listOf(-1L) },
+                )
+            } else flowOf(null)
         }
 
     internal fun observeLedgerAccess(): Flow<LedgerAccessContext?> = core.apiProvider.observeActiveLedgerAccess()

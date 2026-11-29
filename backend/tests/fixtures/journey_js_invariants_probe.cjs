@@ -2091,8 +2091,66 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(hConf.savedBanner.querySelector("[data-manual-saved-link]").href, "/web/expenses/77/edit?ledger_id=ldg");
   }
 
+  async function verifyRecurringLostAckReconcileParity() {
+    const seriesUuid = "11111111-2222-4333-8444-555555555555";
+    const refSecond = "c".repeat(32);
+    const hRec = makeManualHarness({ skipAutoMount: true });
+    hRec.elements.ledger_id = { name: "ledger_id", value: "ldg", tagName: "INPUT" };
+    hRec.elements.return_to = { name: "return_to", value: "recurring_occurrence", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hRec.elements.return_recurring_public_id = { name: "return_recurring_public_id", value: seriesUuid, tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hRec.elements.return_month = { name: "return_month", value: "2026-08", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hRec.elements.return_payment_expense_id = { name: "return_payment_expense_id", value: "41", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hRec.elements.merchant.value = "海外订阅";
+    hRec.elements.currency_code.value = "USD";
+    hRec.elements.amount_major.value = "20.00";
+    hRec.elements.category.value = "其他";
+    const topAnchor = { href: `/web/recurring/${seriesUuid}/occurrence?ledger_id=ldg&month=2026-08&payment_id=41` };
+    const topLabel = { closest: sel => (sel === "a" ? topAnchor : null) };
+    let replacedUrl = "";
+    hRec.window.history = { replaceState: (_s, _t, u) => { replacedUrl = String(u); } };
+    hRec.window.TicketboxManualDrafts.save(hRec.scope, refSecond, "submitted", {
+      amount_major: "12.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "实际门店", category: "通勤", spent_at: "2026-08-16T10:00", note: "",
+      return_to: "recurring_occurrence", return_recurring_public_id: seriesUuid,
+      return_month: "2026-08", return_payment_expense_id: "41",
+    });
+    const expectedSecondSerialized = JSON.stringify(hRec.window.TicketboxManualDrafts.read(refSecond).values);
+    hRec.window.fetch = async () => ({
+      ok: true,
+      text: async () => `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refSecond, scope: hRec.scope, originalTarget: { expenseId: 42, rowVersion: 1 } })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: expectedSecondSerialized })}'><strong class="money-value">12.00 CNY</strong></div>`,
+    });
+    hRec.window.location.href = `https://ticketbox.test/web/expenses/new?ledger_id=ldg&return_to=recurring_occurrence&return_recurring_public_id=${seriesUuid}&return_month=2026-08&return_payment_expense_id=41#manual-${refSecond}`;
+    hRec.window.location.hash = "#manual-" + refSecond;
+    vm.runInNewContext(manualSrc, {
+      window: hRec.window,
+      document: {
+        querySelector: sel => {
+          if (sel === "[data-task-return-label]") return topLabel;
+          if (sel.includes("scope")) return hRec.form;
+          if (sel.includes("actions")) return hRec.actions;
+          if (sel.includes("saved-banner")) return hRec.savedBanner;
+          if (sel.includes("manual-error")) return hRec.errorBox;
+          return hRec.shelf;
+        },
+        createElement: () => ({ textContent: "", dataset: {}, append() {}, setAttribute() {}, closest: () => null }),
+      },
+      URL,
+      CustomEvent: class { constructor(t) { this.type = t; } },
+    });
+    await flush();
+    assert.equal(hRec.window.TicketboxManualDrafts.read(refSecond), null);
+    assert.equal(hRec.elements.merchant.value, "实际门店");
+    assert.equal(hRec.elements.currency_code.value, "CNY");
+    assert.equal(hRec.elements.category.value, "通勤");
+    assert.equal(hRec.elements.amount_major.value, "");
+    assert.equal(hRec.elements.return_payment_expense_id.value, "42");
+    assert.ok(topAnchor.href.includes("payment_id=42") && !topAnchor.href.includes("payment_id=41"));
+    assert.ok(replacedUrl.includes("return_payment_expense_id=42") && replacedUrl.includes("carried_currency=CNY"));
+  }
+
   await verifyRound11CategoryInvariants();
   await verifyConflictedDraftNeverAutoDeletes();
+  await verifyRecurringLostAckReconcileParity();
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;

@@ -62,9 +62,11 @@ private fun ExpenseEditViewModel.resolveCompletionReceiptActions(
 ): ReceiptActions {
     val binding = fxBinding
     val repo = factory.repository
+    val batchIds = exit.scopedBatchIds
     val nextId = if (binding == null || exit.onOpenNextPending == null) null else {
-        val observed by remember(binding, receipt.id) { repo.observeNextPendingId(binding, receipt.id) }
-            .collectAsStateWithLifecycle(null)
+        val observed by remember(binding, receipt.id, batchIds) {
+            repo.observeNextPendingId(binding, receipt.id, batchIds)
+        }.collectAsStateWithLifecycle(null)
         observed
     }
     return buildCompletionReceiptActions(receipt, nextId, repo.captureDeferredLedgerBinding(), exit)

@@ -86,7 +86,7 @@ internal fun PendingCaptureSheet(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            if (hasTask) PendingCaptureProgress(state, actions.onOpenUploadExpense, onDismiss)
+            if (hasTask) PendingCaptureProgress(state, actions, onDismiss)
             state.message?.let { CaptureNote(it.asString()) }
             if (!choosing) PendingCaptureFeedback(state, actions, onOpenExpense, onDismiss)
             CaptureNote(stringResource(R.string.pending_capture_original_note))
@@ -150,8 +150,13 @@ private fun PendingSelectedImages(selection: PendingUploadSelectionUiState) {
 }
 
 @Composable
-private fun PendingCaptureProgress(state: PendingUiState, onOpenExpense: (Long) -> Unit, onDismiss: () -> Unit) {
+private fun PendingCaptureProgress(
+    state: PendingUiState,
+    actions: PendingScreenChromeActions,
+    onDismiss: () -> Unit,
+) {
     val originals = state.upload.originals
+    val batchIds = originals.mapNotNull { it.expenseId }.distinct()
     val received = originals.count { it.expenseId != null }
     AppSectionHeader(stringResource(R.string.pending_capture_progress), stringResource(R.string.pending_capture_received, received, originals.size))
     LinearProgressIndicator(progress = { received.toFloat() / originals.size }, modifier = Modifier.fillMaxWidth())
@@ -165,7 +170,10 @@ private fun PendingCaptureProgress(state: PendingUiState, onOpenExpense: (Long) 
                 Text(original.fileName ?: stringResource(R.string.pending_capture_image, original.position), style = MaterialTheme.typography.titleMedium)
                 CaptureNote(stringResource(original.statusLabel()))
                 original.expenseId?.let { id ->
-                    TextButton(onClick = { onDismiss(); onOpenExpense(id) }) {
+                    TextButton(onClick = {
+                        onDismiss()
+                        actions.onOpenUploadBatchExpense?.invoke(id, batchIds) ?: actions.onOpenUploadExpense(id)
+                    }) {
                         Text(stringResource(if (expense != null) R.string.pending_capture_review else R.string.pending_capture_open_original))
                     }
                 }
@@ -212,11 +220,15 @@ private fun PendingCaptureActions(state: PendingUiState, actions: PendingScreenC
     }
 }
 
-internal data class CaptureReviewTarget(val ids: List<Long>) {
+internal data class CaptureReviewTarget(
+    val ids: List<Long>,
+    val batchIds: List<Long> = ids,
+) {
     val bulk get() = ids.size > 1
 
     fun open(actions: PendingScreenChromeActions) {
-        if (bulk) actions.onOpenUploadBulkConfirm(ids.toSet()) else actions.onOpenUploadExpense(ids.first())
+        if (bulk) actions.onOpenUploadBulkConfirm(ids.toSet())
+        else actions.onOpenUploadBatchExpense?.invoke(ids.first(), batchIds) ?: actions.onOpenUploadExpense(ids.first())
     }
 }
 
@@ -226,8 +238,8 @@ internal fun captureReviewTarget(state: PendingUiState, selectionCount: Int): Ca
     val items = state.items.associateBy { it.id }
     val pending = uploaded.filter { it in items && it !in state.actionInProgressIds }
     val ready = pending.filter { pendingPrimaryReviewAction(items.getValue(it)) == PendingPrimaryReviewAction.Confirm }
-    if (!state.readOnly && ready.size >= 2) return CaptureReviewTarget(ready)
-    return (pending.firstOrNull() ?: uploaded.firstOrNull())?.let { CaptureReviewTarget(listOf(it)) }
+    if (!state.readOnly && ready.size >= 2) return CaptureReviewTarget(ready, uploaded)
+    return (pending.firstOrNull() ?: uploaded.firstOrNull())?.let { CaptureReviewTarget(listOf(it), uploaded) }
 }
 
 @Composable

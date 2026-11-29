@@ -82,6 +82,27 @@ class NextPendingReceiptRoomTest {
                         assertEquals(3L, ids.receive())
                         dao.update(third.copy(id = pk, status = "confirmed"))
                         assertNull(ids.receive())
+
+                        // R30-A2: Batch [10, 20] with newer out-of-batch 99 stays strictly inside [10, 20],
+                        // then emits null when [10, 20] is exhausted even though 99 remains pending!
+                        val b10 = row.copy(id = 10, publicId = "b-10", createdAt = "2026-09-01T10:00:00Z").toEntity("family")
+                        val b20 = row.copy(id = 20, publicId = "b-20", createdAt = "2026-09-01T10:01:00Z").toEntity("family")
+                        val out99 = row.copy(id = 99, publicId = "out-99", createdAt = "2026-09-01T12:00:00Z").toEntity("family")
+                        val pk10 = dao.insert(b10)
+                        val pk20 = dao.insert(b20)
+                        dao.insert(out99)
+                        assertEquals(99L, dao.observeNextPendingId("family", 10L).first())
+                        val scopedAfter10 = dao.observeNextPendingId(
+                            "family", 10L, filterByBatch = true, batchIds = listOf(10L, 20L),
+                        ).first()
+                        assertEquals(20L, scopedAfter10)
+                        dao.update(b10.copy(id = pk10, status = "confirmed"))
+                        dao.update(b20.copy(id = pk20, status = "confirmed"))
+                        val scopedAfter20 = dao.observeNextPendingId(
+                            "family", 20L, filterByBatch = true, batchIds = listOf(10L, 20L),
+                        ).first()
+                        assertNull(scopedAfter20)
+                        assertEquals(99L, dao.observeNextPendingId("family", 20L).first())
                     }
                 } finally { ids.cancel() }
             } finally { db.close() }

@@ -321,14 +321,12 @@
     return ack;
   }
 
-  function readReceiptCheckStatus(doc, expectedSerialized) {
+  function readReceiptCheck(doc, expectedSerialized) {
     const checkNode = doc.querySelector("[data-manual-receipt-check]");
-    if (!checkNode) return "unproven";
+    if (!checkNode) return null;
     const check = JSON.parse(checkNode.getAttribute("data-manual-receipt-check") || "null");
-    if (!check || typeof check.status !== "string" || check.checkedValues !== expectedSerialized) {
-      return "unproven";
-    }
-    return check.status === "matched" || check.status === "conflict" ? check.status : "unproven";
+    if (!check || typeof check.status !== "string" || check.checkedValues !== expectedSerialized) return null;
+    return check.status === "matched" || check.status === "conflict" ? check : null;
   }
 
   function isLiveSnapshotUnchanged(ref, expectedSerialized) {
@@ -362,9 +360,56 @@
     activate(nextRef || freshClientRef(), false);
   }
 
+  function reconciledContinuePayload() {
+    const tf = {};
+    ["time_precision", "calendar_revision", "user_local_date", "source_timezone", "source_utc_offset_seconds", "accounting_date"]
+      .forEach(k => { if (nativeValues[k] !== undefined) tf[k] = nativeValues[k]; });
+    return {
+      funding_accounts: [],
+      spent_at: nativeValues.spent_at || "",
+      user_local_date: nativeValues.user_local_date || "",
+      time_form: Object.keys(tf).length ? {...tf, wall_time: nativeValues.spent_at || ""} : null,
+    };
+  }
+
+  function appendRecurringReturnExtras(out, saved) {
+    const pm = String(saved.return_payment_month || "").trim();
+    if (pm === "all" || /^\d{4}-(0[1-9]|1[0-2])$/.test(pm)) out.searchParams.set("payment_month", pm);
+    const q = String(saved.return_query || "").trim();
+    if (q && Array.from(q).length <= 150) out.searchParams.set("q", q);
+  }
+
+  function buildReconciledRecurringReturnHref(saved, paymentId) {
+    if (!isValidRecurringOrigin(saved)) return "";
+    const out = new URL(`/web/recurring/${saved.return_recurring_public_id}/occurrence`, window.location.href);
+    const ledger = form.elements.namedItem("ledger_id")?.value;
+    if (ledger) out.searchParams.set("ledger_id", ledger);
+    out.searchParams.set("month", saved.return_month);
+    if (paymentId) out.searchParams.set("payment_id", paymentId);
+    appendRecurringReturnExtras(out, saved);
+    return out.href.length <= MAX_VERIFY_GET_URL_LENGTH ? (out.pathname + out.search) : "";
+  }
+
+  function buildReconciledContinueHref(record, nextValues) {
+    const base = new URL(draftHref({clientRef: record.clientRef, values: nextValues}).split("#")[0], window.location.href);
+    const code = String(nextValues.currency_code || "").trim();
+    if (code) base.searchParams.set("carried_currency", code);
+    const cat = String(nextValues.category || "").trim();
+    if (cat && cat !== "其他") base.searchParams.set("carried_category", cat);
+    const merch = String(nextValues.merchant || "").trim();
+    if (merch) {
+      const withMerch = new URL(base.href);
+      withMerch.searchParams.set("carried_merchant", merch);
+      if (withMerch.href.length <= MAX_VERIFY_GET_URL_LENGTH) return withMerch.pathname + withMerch.search;
+      base.searchParams.set("carried_from_ref", record.clientRef);
+    }
+    return base.href.length <= MAX_VERIFY_GET_URL_LENGTH ? (base.pathname + base.search) : "/web/expenses/new";
+  }
+
   function applyReconciledReceipt(doc, record, ack, serializedValues) {
     if (!isLiveSnapshotUnchanged(record.clientRef, serializedValues)) return;
-    const checkStatus = readReceiptCheckStatus(doc, serializedValues);
+    const check = readReceiptCheck(doc, serializedValues);
+    const checkStatus = check ? check.status : "unproven";
     if (checkStatus === "conflict") {
       drafts.save(scope, record.clientRef, "blocked", record.values, "conflict");
       renderShelf();
@@ -373,9 +418,13 @@
     }
     if (checkStatus !== "matched" || !drafts.acknowledge(ack)) return;
     const {detailHref, amountLabel} = extractReconciledBannerMeta(doc, record.values.amount_major);
+    const expenseId = ack?.originalTarget?.expenseId ? String(ack.originalTarget.expenseId) : "";
+    const nextValues = buildContinuedDraftValues(record.values, reconciledContinuePayload());
+    const returnHref = check.returnHref || buildReconciledRecurringReturnHref(record.values, expenseId);
+    syncContinueOrigin({return_href: returnHref, return_payment_expense_id: isValidRecurringOrigin(record.values) ? expenseId : ""}, nextValues);
     renderShelf();
     showSavedBanner("已自动找回上一笔保存结果 · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "), detailHref);
-    resetToNextDraft({...nativeValues, amount_major: "", note: "", original_file: "", category_choice: "", category_manual: ""}, null);
+    resetToNextDraft(nextValues, null, buildReconciledContinueHref(record, nextValues));
   }
 
   function readVerifyCsrfToken() {

@@ -108,6 +108,7 @@ internal fun PendingRoute(
                 onOpenRepaymentReview = shellState::openRepaymentDrafts,
                 onOpenDataQuality = { shellState.openSecondaryPage(ProductSecondaryPage.InsightsDataQuality) },
                 onOpenUploadExpense = { navController.openExpense(it) },
+                onOpenUploadBatchExpense = { id, batchIds -> navController.openExpense(id, batchIds) },
             ),
             filterRequest = shellState.pendingFilterRequest,
             uploadSelection = pendingUploadSelectionUi(context, shellState.launchAction),
@@ -115,7 +116,7 @@ internal fun PendingRoute(
         itemActions = pendingExpenseQueueActions(navController, pendingViewModel),
         reviewActions = pendingReviewFlowActions(pendingViewModel),
         sheetActions = pendingReviewSheetActions(pendingViewModel).copy(
-            onOpenExpense = navController::openExpense,
+            onOpenExpense = { navController.openExpense(it) },
             onCompareOriginals = { originalIds = it },
         ),
     )
@@ -146,6 +147,7 @@ internal data class PendingInboxNavigationActions(
     val onOpenRepaymentReview: () -> Unit,
     val onOpenDataQuality: () -> Unit,
     val onOpenUploadExpense: (Long) -> Unit = {},
+    val onOpenUploadBatchExpense: ((Long, List<Long>) -> Unit)? = null,
 )
 
 internal fun pendingScreenChromeActions(
@@ -162,6 +164,7 @@ internal fun pendingScreenChromeActions(
     onOpenDataQuality = navigation.onOpenDataQuality,
     onOpenUploadBulkConfirm = viewModel::openBulkConfirm,
     onOpenUploadExpense = navigation.onOpenUploadExpense,
+    onOpenUploadBatchExpense = navigation.onOpenUploadBatchExpense,
     onRetryEnrichment = viewModel::retryEnrichmentObservation,
     onDismissEnrichment = viewModel::dismissEnrichmentFeedback,
     onDismissCompletedUpload = viewModel::dismissCompletedUpload,

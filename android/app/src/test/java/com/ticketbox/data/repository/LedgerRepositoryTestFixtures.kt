@@ -483,8 +483,18 @@ internal class LedgerFakeDao : ExpenseDao, com.ticketbox.data.local.ExpenseFactQ
         MutableStateFlow(emptyList())
     override suspend fun getConfirmedStreamOffsets(ledgerId: String): List<ExpenseOffsetStreamEntity> = emptyList()
     override suspend fun getConfirmed(ledgerId: String): List<ExpenseEntity> = map.values.filter { it.ledgerId == ledgerId }
-    override fun observeNextPendingId(ledgerId: String, confirmedId: Long) = kotlinx.coroutines.flow.flow {
-        emit(getPending(ledgerId).mapNotNull { it.serverId }.firstOrNull { it != confirmedId })
+    override fun observeNextPendingId(
+        ledgerId: String,
+        confirmedId: Long,
+        filterByBatch: Boolean,
+        batchIds: List<Long>,
+    ) = kotlinx.coroutines.flow.flow {
+        val allowed = if (filterByBatch) batchIds.toSet() else null
+        emit(
+            getPending(ledgerId)
+                .mapNotNull { it.serverId }
+                .firstOrNull { it != confirmedId && (allowed == null || it in allowed) },
+        )
     }
 
     override suspend fun getPending(ledgerId: String): List<ExpenseEntity> =

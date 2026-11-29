@@ -229,6 +229,14 @@ def _build_result_retry_href(
     return candidate if _wire_url_len(candidate, origin_len=origin_len) <= _MAX_RESULT_RETRY_URL_LEN else base_url
 
 
+def _result_matched_origin(
+    return_context: ExpenseReturnContext, receipt, *, matched: bool
+) -> dict[str, str]:
+    if matched and receipt is not None and return_context.return_to == "recurring_occurrence":
+        return replace(return_context, return_payment_expense_id=str(receipt.id)).as_kwargs()
+    return return_context.as_kwargs()
+
+
 def _render_manual_expense_result(
     request: Request,
     db: Session,
@@ -264,24 +272,21 @@ def _render_manual_expense_result(
         origin_len=origin_len,
     )
     check_status = _verify_saved_manual_draft_values(
-        db,
-        auth=auth,
-        selected_id=selected_id,
-        client_ref=client_ref,
-        raw_draft_values=draft_values,
-        stored_fingerprint=stored_fp,
+        db, auth=auth, selected_id=selected_id, client_ref=client_ref,
+        raw_draft_values=draft_values, stored_fingerprint=stored_fp,
     )
     view_state = _resolve_receipt_view_state(receipt, check_status)
     return_to_draft = view_state != "matched"
+    settled_origin = _result_matched_origin(return_context, receipt, matched=not return_to_draft)
     default_return_href = _bounded_href(
-        return_href(ledger_id=selected_id, default_path="/web/confirmed", **origin),
+        return_href(ledger_id=selected_id, default_path="/web/confirmed", **settled_origin),
         f"/web/confirmed?{_urlencode_q({'ledger_id': selected_id})}",
         origin_len=origin_len,
     )
     default_return_label = return_label(return_context.return_to, default="返回流水")
     detail_href = (
         _bounded_href(
-            flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id, **origin),
+            flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id, **settled_origin),
             flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id),
             origin_len=origin_len,
         )

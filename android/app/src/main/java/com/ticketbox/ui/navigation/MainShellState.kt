@@ -313,8 +313,20 @@ internal fun PrimaryDomain.toPrimaryNavItem(): AppPrimaryNavItem = AppPrimaryNav
     icon = ImageVector.vectorResource(iconRes),
 )
 
-internal fun NavHostController.openExpense(expenseId: Long) {
+internal const val EXPENSE_BATCH_IDS_KEY = "upload_batch_ids"
+
+internal fun NavHostController.openExpense(
+    expenseId: Long,
+    batchIds: List<Long> = emptyList(),
+    replaceCurrent: Boolean = false,
+) {
     navigate(expenseRoute(expenseId)) {
-        launchSingleTop = true
+        if (replaceCurrent) popUpTo(EXPENSE_ROUTE) { inclusive = true }
+        else launchSingleTop = true
+    }
+    if (batchIds.isNotEmpty()) {
+        currentBackStackEntry?.savedStateHandle?.set(EXPENSE_BATCH_IDS_KEY, batchIds.distinct().toLongArray())
+    } else {
+        currentBackStackEntry?.savedStateHandle?.remove<LongArray>(EXPENSE_BATCH_IDS_KEY)
     }
 }

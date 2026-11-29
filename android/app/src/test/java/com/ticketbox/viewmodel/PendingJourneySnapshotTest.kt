@@ -57,6 +57,25 @@ internal class PendingJourneySnapshotTest : PendingViewModelReviewTestBase() {
         assertEquals(listOf(2L), captureReviewTarget(state.copy(items = emptyList()), 0)?.ids)
         assertNull(captureReviewTarget(state, 1))
         assertNull(captureReviewTarget(state.copy(uploadActionInProgress = true), 0))
+        // R30-A2: Batch [10 ready, 20 missing amount] alongside out-of-batch 99 carries full batchIds=[10, 20]:
+        val mixedOriginals = listOf(10L, 20L).mapIndexed { idx, id -> PendingUploadOriginalUi(idx + 1, null, expenseId = id) }
+        val mixedState = PendingUiState(
+            items = listOf(expense(99), expense(10), expense(20, amountCents = null)),
+            upload = PendingUploadUiState(originals = mixedOriginals),
+        )
+        val singleBatchTarget = assertNotNull(captureReviewTarget(mixedState, 0))
+        assertEquals(listOf(10L), singleBatchTarget.ids)
+        assertEquals(listOf(10L, 20L), singleBatchTarget.batchIds)
+        var capturedPair: Pair<Long, List<Long>>? = null
+        singleBatchTarget.open(
+            com.ticketbox.ui.screens.pending.PendingScreenChromeActions(
+                onRefresh = {}, onUploadScreenshot = {}, onOpenRepaymentReview = {}, onOpenDataQuality = {},
+                onRetryEnrichment = {}, onRetryCapacityUpload = {}, onDiscardCapacityUpload = {},
+                uploadSelection = com.ticketbox.ui.screens.pending.PendingUploadSelectionUiState(0, false, {}, {}),
+                onOpenUploadBatchExpense = { id, batch -> capturedPair = id to batch },
+            ),
+        )
+        assertEquals(10L to listOf(10L, 20L), capturedPair)
     }
 
     @Test fun nextDetailActionRequiresAnotherReceiptAndTheCurrentBindingAtTap() {

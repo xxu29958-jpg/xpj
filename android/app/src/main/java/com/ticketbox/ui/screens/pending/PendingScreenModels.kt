@@ -107,6 +107,7 @@ data class PendingScreenChromeActions(
     val onRequestedFilterConsumed: () -> Unit = {},
     val onOpenUploadBulkConfirm: (Set<Long>) -> Unit = {},
     val onOpenUploadExpense: (Long) -> Unit = {},
+    val onOpenUploadBatchExpense: ((Long, List<Long>) -> Unit)? = null,
     val onDismissCompletedUpload: () -> Unit = {},
     val onDismissEnrichment: () -> Unit = {},
 )

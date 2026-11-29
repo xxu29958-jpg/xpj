@@ -462,8 +462,18 @@ private class FakeExpenseDao : ExpenseDao, ExpenseFactQueryCacheDao by ExpenseFa
             .sortedByDescending { it.expenseTime ?: it.confirmedAt ?: it.createdAt }
     }
 
-    override fun observeNextPendingId(ledgerId: String, confirmedId: Long) = kotlinx.coroutines.flow.flow {
-        emit(getPending(ledgerId).mapNotNull { it.serverId }.firstOrNull { it != confirmedId })
+    override fun observeNextPendingId(
+        ledgerId: String,
+        confirmedId: Long,
+        filterByBatch: Boolean,
+        batchIds: List<Long>,
+    ) = kotlinx.coroutines.flow.flow {
+        val allowed = if (filterByBatch) batchIds.toSet() else null
+        emit(
+            getPending(ledgerId)
+                .mapNotNull { it.serverId }
+                .firstOrNull { it != confirmedId && (allowed == null || it in allowed) },
+        )
     }
 
     override suspend fun getPending(ledgerId: String): List<ExpenseEntity> {

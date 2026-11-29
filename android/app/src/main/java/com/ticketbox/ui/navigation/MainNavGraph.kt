@@ -335,6 +335,7 @@ private fun androidx.navigation.NavGraphBuilder.addExpenseEditRoute(runtime: Mai
             popExitTransition = { expenseEditExit() },
         ) { backStackEntry ->
             val expenseId = backStackEntry.arguments?.getLong(EXPENSE_ID_ARG) ?: return@composable
+            val scopedBatchIds = backStackEntry.savedStateHandle.get<LongArray>(EXPENSE_BATCH_IDS_KEY)?.toList().orEmpty()
             NotificationTaskBoundary(backStackEntry, runtime.screenFactory, { runtime.navController.popBackStack() }) {
             ExpenseEditRoute(
                 expenseId = expenseId,
@@ -345,7 +346,7 @@ private fun androidx.navigation.NavGraphBuilder.addExpenseEditRoute(runtime: Mai
                     onOpenNextPending = { id, adviceInputsChanged ->
                         runtime.shellState.markExpenseEditCompleted()
                         if (adviceInputsChanged) runtime.screenFactory.budgetRepository.invalidateBudgetAdvice()
-                        runtime.navController.navigate(expenseRoute(id)) { popUpTo(EXPENSE_ROUTE) { inclusive = true } }
+                        runtime.navController.openExpense(id, batchIds = scopedBatchIds, replaceCurrent = true)
                     },
                     onCompleted = { adviceInputsChanged ->
                         runtime.shellState.markExpenseEditCompleted()
@@ -358,12 +359,13 @@ private fun androidx.navigation.NavGraphBuilder.addExpenseEditRoute(runtime: Mai
                         }
                         runtime.navController.popBackStack()
                     },
+                    scopedBatchIds = scopedBatchIds,
                 ),
                 related = ExpenseFactNavigation(onOpenRepaymentDrafts = { draftPublicId ->
                     runtime.shellState.openRepaymentDrafts(draftPublicId)
                     runtime.navController.popBackStack()
                 }, onRepairRate = { binding, gap -> runtime.navController.navigate(correctionRateRoute(binding, gap)) },
-                    onOpenExpense = runtime.navController::openExpense),
+                    onOpenExpense = { runtime.navController.openExpense(it) }),
             )
             }
         }
