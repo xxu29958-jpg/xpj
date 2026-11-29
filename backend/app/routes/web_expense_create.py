@@ -317,6 +317,7 @@ def _render_manual_expense_result(
                 return_label=default_return_label,
                 checked_values=draft_values or "",
                 request_fingerprint=stored_fp,
+                funding_accounts=funding_options(db, auth) if not return_to_draft else None,
             )
             if receipt
             else None

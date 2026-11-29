@@ -84,6 +84,7 @@ internal class UserJourneyReductionTest : PendingViewModelReviewTestBase() {
         cand.expect(actions = 11, waits = 10, decisions = 5, repeats = 0)
         assertEquals(6, cand.actions - cand.decisions)
         verifyReceiptlessDoneAutoExitsWithoutUserClick()
+        verifyStaleBindingCannotConsumeReceiptOrNavigateOnNextTap()
         JourneyTelemetryRecorder.record("J2_detail_5_receipts", base, cand)
     }
 
@@ -170,7 +171,7 @@ internal class UserJourneyReductionTest : PendingViewModelReviewTestBase() {
                 val exit = ExpenseEditExitActions(onBack = {}, onCompleted = { navBackStack.removeAt(navBackStack.lastIndex) })
                 val receiptActions = pair.first.buildCompletionReceiptActions(
                     receipt = receipt, nextId = dao.observeNextPendingId("owner", nextId).first(),
-                    currentBinding = pair.second.binding, exit = exit,
+                    readCurrentBinding = { pair.second.binding }, exit = exit,
                 )
                 assertNull(receiptActions.next)
                 trace.act("return to list") { receiptActions.completed() }
@@ -190,7 +191,7 @@ internal class UserJourneyReductionTest : PendingViewModelReviewTestBase() {
                 )
                 val receiptActions = pair.first.buildCompletionReceiptActions(
                     receipt = receipt, nextId = candidateNextId,
-                    currentBinding = pair.second.binding, exit = exit,
+                    readCurrentBinding = { pair.second.binding }, exit = exit,
                 )
                 if (receiptActions.next != null) {
                     trace.act("next", blockingWait = true) {
@@ -283,6 +284,30 @@ private suspend fun TestScope.verifyReceiptlessDoneAutoExitsWithoutUserClick() {
     val exit = ExpenseEditExitActions(onBack = {}, onCompleted = { navBackStack.removeAt(navBackStack.lastIndex) })
     assertTrue(vm.autoExitIfReceiptlessDone(vm.uiState.value, exit))
     assertEquals(listOf("pending"), navBackStack)
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+private suspend fun TestScope.verifyStaleBindingCannotConsumeReceiptOrNavigateOnNextTap() {
+    val dao = FakeExpenseDao()
+    val pk10 = dao.insert(confirmedExpenseDtoFixture().copy(id = 10L, publicId = "p-10", status = "pending", confirmedAt = null).toEntity("owner"))
+    val pair = openDetailEditor(10L)
+    completeDetailConfirm(dao, mapOf(10L to pk10), 10L, pair, withReceipt = true)
+    val (vm, fake) = pair
+    val receipt = assertNotNull(vm.uiState.value.confirmationReceipt)
+    val opened = mutableListOf<Long>()
+    var liveBinding = fake.binding
+    val exit = ExpenseEditExitActions(onBack = {}, onCompleted = {}, onOpenNextPending = { target, _ -> opened += target })
+    val actions = vm.buildCompletionReceiptActions(receipt, 20L, { liveBinding }, exit)
+    val nextAction = assertNotNull(actions.next)
+    liveBinding = fake.binding.copy(ledgerId = "switched_ledger")
+    nextAction.invoke()
+    assertTrue(opened.isEmpty())
+    assertTrue(vm.uiState.value.done)
+    assertNotNull(vm.uiState.value.confirmationReceipt)
+    liveBinding = fake.binding
+    nextAction.invoke()
+    assertEquals(listOf(20L), opened)
+    assertFalse(vm.uiState.value.done)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

@@ -295,9 +295,9 @@
     shelf.hidden = records.length === 0 && unreadableCount === 0 && unattributableErrorCount === 0;
   }
 
-  function persist(nextPhase) {
+  function persist(nextPhase, afterSave = "") {
     if (retained && !drafts.read(currentRef)) throw Error("draft_removed");
-    const record = drafts.save(scope, currentRef, nextPhase, values());
+    const record = drafts.save(scope, currentRef, nextPhase, values(), "", afterSave);
     retained = true;
     window.history.replaceState(null, "", draftHref(record));
     return record;
@@ -360,12 +360,28 @@
     activate(nextRef || freshClientRef(), false);
   }
 
-  function reconciledContinuePayload() {
+  function resolveReconciledFundingAccounts(check) {
+    const fundingEditor = form.querySelector("[data-funding-editor]");
+    if (Array.isArray(check?.fundingAccounts)) {
+      if (fundingEditor) {
+        fundingEditor.dataset.accounts = JSON.stringify(check.fundingAccounts);
+        form.dispatchEvent(new CustomEvent("ticketbox:funding-accounts-updated"));
+      }
+      return check.fundingAccounts;
+    }
+    try {
+      return JSON.parse(fundingEditor?.dataset.accounts || "[]");
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function reconciledContinuePayload(check) {
     const tf = {};
     ["time_precision", "calendar_revision", "user_local_date", "source_timezone", "source_utc_offset_seconds", "accounting_date"]
       .forEach(k => { if (nativeValues[k] !== undefined) tf[k] = nativeValues[k]; });
     return {
-      funding_accounts: [],
+      funding_accounts: resolveReconciledFundingAccounts(check),
       spent_at: nativeValues.spent_at || "",
       user_local_date: nativeValues.user_local_date || "",
       time_form: Object.keys(tf).length ? {...tf, wall_time: nativeValues.spent_at || ""} : null,
@@ -406,6 +422,20 @@
     return base.href.length <= MAX_VERIFY_GET_URL_LENGTH ? (base.pathname + base.search) : "/web/expenses/new";
   }
 
+  function buildReconciledNextDraft(record, check, expenseId) {
+    const wantsContinue = record.afterSave === "continue";
+    const nextValues = wantsContinue
+      ? buildContinuedDraftValues(record.values, reconciledContinuePayload(check))
+      : {...nativeValues, amount_major: "", note: "", original_file: "", category_choice: "", category_manual: ""};
+    const returnHref = check.returnHref || buildReconciledRecurringReturnHref(record.values, expenseId);
+    syncContinueOrigin(
+      {return_href: returnHref, return_payment_expense_id: isValidRecurringOrigin(record.values) ? expenseId : ""},
+      nextValues,
+    );
+    const nextUrl = wantsContinue ? buildReconciledContinueHref(record, nextValues) : undefined;
+    return {nextValues, nextUrl};
+  }
+
   function applyReconciledReceipt(doc, record, ack, serializedValues) {
     if (!isLiveSnapshotUnchanged(record.clientRef, serializedValues)) return;
     const check = readReceiptCheck(doc, serializedValues);
@@ -419,12 +449,10 @@
     if (checkStatus !== "matched" || !drafts.acknowledge(ack)) return;
     const {detailHref, amountLabel} = extractReconciledBannerMeta(doc, record.values.amount_major);
     const expenseId = ack?.originalTarget?.expenseId ? String(ack.originalTarget.expenseId) : "";
-    const nextValues = buildContinuedDraftValues(record.values, reconciledContinuePayload());
-    const returnHref = check.returnHref || buildReconciledRecurringReturnHref(record.values, expenseId);
-    syncContinueOrigin({return_href: returnHref, return_payment_expense_id: isValidRecurringOrigin(record.values) ? expenseId : ""}, nextValues);
+    const {nextValues, nextUrl} = buildReconciledNextDraft(record, check, expenseId);
     renderShelf();
     showSavedBanner("已自动找回上一笔保存结果 · " + [amountLabel, record.values.merchant].filter(Boolean).join(" · "), detailHref);
-    resetToNextDraft(nextValues, null, buildReconciledContinueHref(record, nextValues));
+    resetToNextDraft(nextValues, null, nextUrl);
   }
 
   function readVerifyCsrfToken() {
@@ -820,7 +848,7 @@
 
   function persistSubmittedBeforePost() {
     try {
-      persist("submitted");
+      persist("submitted", "continue");
       return true;
     } catch (_) {
       posting = false;
@@ -984,7 +1012,8 @@
         if (!record || !drafts.matches(record.scope, scope)) throw Error("draft_missing");
         showValues(record.values);
       }
-      persist("submitted");
+      const nativeAfterSave = continueSubmit && event.submitter === continueSubmit ? "continue" : "";
+      persist("submitted", nativeAfterSave);
       phase = "submitted";
       posting = true;
       readOnly(true);

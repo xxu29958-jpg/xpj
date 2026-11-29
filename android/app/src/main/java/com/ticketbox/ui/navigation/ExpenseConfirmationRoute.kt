@@ -41,12 +41,17 @@ internal fun ExpenseEditViewModel.autoExitIfReceiptlessDone(
 internal fun ExpenseEditViewModel.buildCompletionReceiptActions(
     receipt: ExpenseConfirmationReceipt,
     nextId: Long?,
-    currentBinding: LogicalSessionBinding?,
+    readCurrentBinding: () -> LogicalSessionBinding?,
     exit: ExpenseEditExitActions,
 ): ReceiptActions {
     val open = exit.onOpenNextPending
     val next = if (open == null) null else receiptNextAction(
-        receipt.id, nextId, canOpen = { currentBinding != null && currentBinding == fxBinding && consumeDone() },
+        receipt.id,
+        nextId,
+        canOpen = {
+            val currentBinding = readCurrentBinding()
+            currentBinding != null && currentBinding == fxBinding && consumeDone()
+        },
     ) { target -> open(target, consumeDoneAdviceInputsChanged()) }
     return ReceiptActions(next = next) {
         consumeDone()
@@ -69,7 +74,7 @@ private fun ExpenseEditViewModel.resolveCompletionReceiptActions(
         }.collectAsStateWithLifecycle(null)
         observed
     }
-    return buildCompletionReceiptActions(receipt, nextId, repo.captureDeferredLedgerBinding(), exit)
+    return buildCompletionReceiptActions(receipt, nextId, repo::captureDeferredLedgerBinding, exit)
 }
 
 internal fun receiptNextAction(confirmedId: Long, nextId: Long?, canOpen: () -> Boolean, open: (Long) -> Unit): (() -> Unit)? {

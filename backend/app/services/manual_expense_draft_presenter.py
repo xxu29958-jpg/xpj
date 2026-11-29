@@ -44,8 +44,9 @@ def manual_receipt_check_payload(
     return_label: str = "",
     checked_values: str = "",
     request_fingerprint: str | None = None,
-) -> dict[str, str]:
-    return {
+    funding_accounts: list[Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "status": status,
         "verifyHref": verify_href,
         "originalHref": original_href,
@@ -54,6 +55,9 @@ def manual_receipt_check_payload(
         "checkedValues": checked_values,
         "requestFingerprint": request_fingerprint or "",
     }
+    if funding_accounts is not None:
+        payload["fundingAccounts"] = funding_accounts
+    return payload
 
 
 def manual_request_fingerprint(payload) -> str:

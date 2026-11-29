@@ -138,8 +138,11 @@
     });
   }
 
-  function presentMatchedFeedback(ack, check) {
+  function presentMatchedFeedback(ack, check, detailHref) {
     if (status) status.hidden = true;
+    if (detailHref) {
+      applyElementAttr("a.product-entry[href*='/web/expenses/']", el => { el.href = detailHref; });
+    }
     applyResultSurface({
       matched: true,
       heading: "这笔记录，已保存",
@@ -250,32 +253,37 @@
     });
   }
 
-  function extractVerifiedStatus(doc, serializedValues) {
+  function extractVerifiedOutcome(doc, serializedValues) {
     const verified = readCheckPayload(doc);
-    if (!verified || verified.checkedValues !== serializedValues) return "unproven";
-    return verified.status === "matched" || verified.status === "conflict" ? verified.status : "unproven";
+    if (!verified || verified.checkedValues !== serializedValues) {
+      return {status: "unproven", check: null, detailHref: ""};
+    }
+    const status = verified.status === "matched" || verified.status === "conflict" ? verified.status : "unproven";
+    const detailNode = doc.querySelector ? doc.querySelector("a.product-entry[href*='/web/expenses/']") : null;
+    const detailHref = detailNode && typeof detailNode.getAttribute === "function" ? (detailNode.getAttribute("href") || "") : "";
+    return {status, check: status === "matched" ? verified : null, detailHref};
   }
 
-  async function fetchVerifiedStatus(verifyHref, ack, serializedValues) {
+  async function fetchVerifiedOutcome(verifyHref, ack, serializedValues) {
     if (!verifyHref || typeof window.fetch !== "function" || typeof window.DOMParser !== "function") {
-      return "unproven";
+      return {status: "unproven", check: null, detailHref: ""};
     }
     try {
       const response = await requestVerificationHtml(verifyHref, ack, serializedValues);
-      if (!response.ok) return "unproven";
+      if (!response.ok) return {status: "unproven", check: null, detailHref: ""};
       const doc = new window.DOMParser().parseFromString(await response.text(), "text/html");
-      return extractVerifiedStatus(doc, serializedValues);
+      return extractVerifiedOutcome(doc, serializedValues);
     } catch (_) {
-      return "unproven";
+      return {status: "unproven", check: null, detailHref: ""};
     }
   }
 
-  async function resolveRecordStatus(check, ack, serializedValues, forceNetwork) {
+  async function resolveRecordOutcome(check, ack, serializedValues, forceNetwork) {
     const canReuseInline = !forceNetwork && check.checkedValues === serializedValues;
     if (canReuseInline && (check.status === "matched" || check.status === "conflict")) {
-      return check.status;
+      return {status: check.status, check, detailHref: ""};
     }
-    return fetchVerifiedStatus(check.verifyHref, ack, serializedValues);
+    return fetchVerifiedOutcome(check.verifyHref, ack, serializedValues);
   }
 
   function buildRetiredReturnTarget(ack, check) {
@@ -285,15 +293,16 @@
     };
   }
 
-  function presentResolvedSnapshotState(state, ack, check, serializedValues, recordToSave, retiredElsewhere) {
-    if (state === "matched") {
+  function presentResolvedSnapshotState(outcome, ack, check, serializedValues, recordToSave, retiredElsewhere) {
+    const activeCheck = outcome.check || check;
+    if (outcome.status === "matched") {
       retainedTargetSerialized = "";
       sawLocalDraft = false;
-      presentMatchedFeedback(ack, check);
+      presentMatchedFeedback(ack, activeCheck, outcome.detailHref);
       return true;
     }
-    const originalHref = resolveOriginalHref(ack, check);
-    if (state === "conflict") {
+    const originalHref = resolveOriginalHref(ack, activeCheck);
+    if (outcome.status === "conflict") {
       retainedTargetSerialized = "";
       sawLocalDraft = false;
       if (recordToSave) drafts.save(recordToSave.scope, ack.clientRef, "blocked", recordToSave.values, "conflict");
@@ -301,8 +310,8 @@
       return false;
     }
     retainedTargetSerialized = serializedValues;
-    const retryHref = buildVerifyUrl(check ? check.verifyHref : "", ack, serializedValues);
-    presentUnprovenFeedback(originalHref, retryHref, retiredElsewhere ? buildRetiredReturnTarget(ack, check) : null);
+    const retryHref = buildVerifyUrl(activeCheck ? activeCheck.verifyHref : "", ack, serializedValues);
+    presentUnprovenFeedback(originalHref, retryHref, retiredElsewhere ? buildRetiredReturnTarget(ack, activeCheck) : null);
     return false;
   }
 
@@ -336,18 +345,18 @@
         presentUnprovenFeedback(resolveOriginalHref(ack, null), "", buildRetiredReturnTarget(ack, null));
         return false;
       }
-      const state = await resolveRecordStatus(check, ack, pendingTarget, opts.forceNetwork);
-      return presentResolvedSnapshotState(state, ack, check, pendingTarget, null, sawLocalDraft);
+      const outcome = await resolveRecordOutcome(check, ack, pendingTarget, opts.forceNetwork);
+      return presentResolvedSnapshotState(outcome, ack, check, pendingTarget, null, sawLocalDraft);
     }
     const canRetryUrlSnapshot = Boolean(
       opts.forceNetwork && check && check.checkedValues && check.status !== "conflict"
     );
     if (canRetryUrlSnapshot) {
-      const state = await fetchVerifiedStatus(check.verifyHref, ack, check.checkedValues);
-      return presentResolvedSnapshotState(state, ack, check, check.checkedValues, null, false);
+      const outcome = await fetchVerifiedOutcome(check.verifyHref, ack, check.checkedValues);
+      return presentResolvedSnapshotState(outcome, ack, check, check.checkedValues, null, false);
     }
     if (hasTransferredOriginalTask(ack) && (!check || check.status !== "conflict")) {
-      presentMatchedFeedback(ack, check);
+      presentMatchedFeedback(ack, check, "");
       return true;
     }
     return restoreInitialOrCheckState(ack, check, initialSurface);
@@ -376,8 +385,8 @@
       return false;
     }
     presentPendingVerification(originalHref);
-    const state = await resolveRecordStatus(check, ack, serializedValues, opts.forceNetwork);
-    return presentResolvedSnapshotState(state, ack, check, serializedValues, record, false);
+    const outcome = await resolveRecordOutcome(check, ack, serializedValues, opts.forceNetwork);
+    return presentResolvedSnapshotState(outcome, ack, check, serializedValues, record, false);
   }
 
   function inspectInitialDraft(ack) {

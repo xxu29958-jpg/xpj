@@ -73,13 +73,21 @@
       }
     }
 
-    function save(scope, ref, phase, values, serverResult = "") {
+    function resolveSavedAfterSave(previous, phase, afterSave) {
+      if (phase === "editing") return "";
+      const candidate = afterSave || (previous ? previous.afterSave : "") || "";
+      return candidate === "continue" ? "continue" : "";
+    }
+
+    function save(scope, ref, phase, values, serverResult = "", afterSave = "") {
       const next = {version: 1, scope: scopeValue(scope), clientRef: ref, phase,
         values: fieldValues(values), updatedAt: Date.now()};
       if (!["editing", "submitted", "blocked"].includes(phase)) throw Error("invalid_draft_phase");
       const previous = read(ref);
       const sticky = resolveBlockedServerResult(previous, phase, serverResult);
       if (sticky) next.serverResult = sticky;
+      const cont = resolveSavedAfterSave(previous, phase, afterSave);
+      if (cont) next.afterSave = cont;
       assertValidTransition(previous, next, serverResult);
       return write(next);
     }

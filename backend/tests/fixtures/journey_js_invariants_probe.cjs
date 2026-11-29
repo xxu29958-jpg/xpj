@@ -2100,6 +2100,10 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     hRec.elements.return_recurring_public_id = { name: "return_recurring_public_id", value: seriesUuid, tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
     hRec.elements.return_month = { name: "return_month", value: "2026-08", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
     hRec.elements.return_payment_expense_id = { name: "return_payment_expense_id", value: "41", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hRec.elements.funding_json = { name: "funding_json", value: "[]", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    const fundingEditorNode = { dataset: { accounts: JSON.stringify([{ public_id: "acc_cny", name: "招行卡", currency_code: "CNY", row_version: 7, archived: false, credit_kind: "" }]) } };
+    const origQuery = hRec.form.querySelector.bind(hRec.form);
+    hRec.form.querySelector = sel => (sel === "[data-funding-editor]" ? fundingEditorNode : origQuery(sel));
     hRec.elements.merchant.value = "海外订阅";
     hRec.elements.currency_code.value = "USD";
     hRec.elements.amount_major.value = "20.00";
@@ -2108,12 +2112,17 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     const topLabel = { closest: sel => (sel === "a" ? topAnchor : null) };
     let replacedUrl = "";
     hRec.window.history = { replaceState: (_s, _t, u) => { replacedUrl = String(u); } };
+    const submittedFunding = JSON.stringify([{
+      component_id: "11111111-1111-4111-8111-222222222222", account_public_id: "acc_cny", account_row_version: 6,
+      account_currency: "CNY", account_name: "招行卡", expense_currency: "CNY", expense_amount: "12.00", account_amount: "12.00",
+    }]);
     hRec.window.TicketboxManualDrafts.save(hRec.scope, refSecond, "submitted", {
       amount_major: "12.00", currency_code: "CNY", home_currency_code: "CNY",
       merchant: "实际门店", category: "通勤", spent_at: "2026-08-16T10:00", note: "",
+      funding_json: submittedFunding,
       return_to: "recurring_occurrence", return_recurring_public_id: seriesUuid,
       return_month: "2026-08", return_payment_expense_id: "41",
-    });
+    }, "", "continue");
     const expectedSecondSerialized = JSON.stringify(hRec.window.TicketboxManualDrafts.read(refSecond).values);
     hRec.window.fetch = async () => ({
       ok: true,
@@ -2143,9 +2152,51 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(hRec.elements.currency_code.value, "CNY");
     assert.equal(hRec.elements.category.value, "通勤");
     assert.equal(hRec.elements.amount_major.value, "");
+    const carriedParts = JSON.parse(hRec.elements.funding_json.value);
+    assert.equal(carriedParts.length, 1);
+    assert.equal(carriedParts[0].account_public_id, "acc_cny");
+    assert.equal(carriedParts[0].account_row_version, 7);
+    assert.equal(carriedParts[0].expense_amount, "");
+    assert.equal(carriedParts[0].account_amount, "");
     assert.equal(hRec.elements.return_payment_expense_id.value, "42");
     assert.ok(topAnchor.href.includes("payment_id=42") && !topAnchor.href.includes("payment_id=41"));
     assert.ok(replacedUrl.includes("return_payment_expense_id=42") && replacedUrl.includes("carried_currency=CNY"));
+
+    // R31-B2: Normal single-submit ("记下这笔支出", afterSave === "") lost reply restores nativeValues without carrying merchant/category:
+    const refSingle = "d".repeat(32);
+    const hSingle = makeManualHarness({ skipAutoMount: true });
+    let singleReplacedUrl = "";
+    hSingle.window.history = { replaceState: (_s, _t, u) => { singleReplacedUrl = String(u); } };
+    hSingle.elements.merchant.value = "";
+    hSingle.elements.category.value = "其他";
+    hSingle.window.TicketboxManualDrafts.save(hSingle.scope, refSingle, "submitted", {
+      amount_major: "26.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "全家便利店", category: "餐饮", spent_at: "2026-08-16T12:00", note: "",
+    });
+    const singleSerialized = JSON.stringify(hSingle.window.TicketboxManualDrafts.read(refSingle).values);
+    hSingle.window.fetch = async () => ({
+      ok: true,
+      text: async () => `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refSingle, scope: hSingle.scope, originalTarget: { expenseId: 50, rowVersion: 1 } })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: singleSerialized })}'><strong class="money-value">26.00 CNY</strong></div>`,
+    });
+    hSingle.window.location.href = "https://ticketbox.test/web/expenses/new?ledger_id=ldg#manual-" + refSingle;
+    hSingle.window.location.hash = "#manual-" + refSingle;
+    vm.runInNewContext(manualSrc, {
+      window: hSingle.window,
+      document: {
+        querySelector: sel => (
+          sel.includes("scope") ? hSingle.form : sel.includes("actions") ? hSingle.actions :
+          sel.includes("saved-banner") ? hSingle.savedBanner : sel.includes("manual-error") ? hSingle.errorBox : hSingle.shelf
+        ),
+        createElement: () => ({ textContent: "", dataset: {}, append() {}, setAttribute() {}, closest: () => null }),
+      },
+      URL,
+      CustomEvent: class { constructor(t) { this.type = t; } },
+    });
+    await flush();
+    assert.equal(hSingle.window.TicketboxManualDrafts.read(refSingle), null);
+    assert.equal(hSingle.elements.merchant.value, "");
+    assert.equal(hSingle.elements.category.value, "其他");
+    assert.ok(!singleReplacedUrl.includes("carried_merchant=") && !singleReplacedUrl.includes("carried_currency="));
   }
 
   await verifyRound11CategoryInvariants();
