@@ -73,7 +73,16 @@ function createManualNodes(elements, scope) {
     replaceChildren() { this.children.length = 0; },
     appendChild(node) { this.children.push(node); },
   };
+  const hasTimeFields = Boolean(elements.time_precision);
+  const timeZoneSummary = hasTimeFields
+    ? { textContent: "发生地区与账务归属" + (elements.source_timezone?.value ? " · " + elements.source_timezone.value : "") }
+    : null;
+  const timeDisclosure = hasTimeFields ? { open: false } : null;
+  const dateSummary = { textContent: "" };
   const selectorMap = [
+    ["[data-manual-time] .product-disclosure > summary", timeZoneSummary],
+    ["[data-manual-time] .product-disclosure", timeDisclosure],
+    ["[data-manual-date-value]", dateSummary],
     ["manual-original", null], ["edit-fields", fields], ["manual-next-entry", continueBtn],
     ["submit", submit], ["status", status], ["result", result],
     ["funding-editor", null], ["recent-merchants", recentBox], ["category-one-off", null],
@@ -83,6 +92,7 @@ function createManualNodes(elements, scope) {
     action: "https://ticketbox.test/web/expenses/new",
     dataset: { manualDraftScope: JSON.stringify(scope), manualDraftResult: "" },
     elements: { namedItem: n => elements[n] || null },
+    appendChild: node => { if (node && node.name) elements[node.name] = node; },
     listeners: formListeners,
     addEventListener: (ev, fn) => {
       (buckets[ev] ||= []).push(fn);
@@ -97,7 +107,10 @@ function createManualNodes(elements, scope) {
       return hit ? hit[1] : options;
     },
   };
-  return { form, fields, submit, actions, shelf, status, savedBanner, errorBox, continueBtn, recentBox };
+  return {
+    form, fields, submit, actions, shelf, status, savedBanner, errorBox, continueBtn, recentBox,
+    timeZoneSummary, timeDisclosure, dateSummary,
+  };
 }
 
 class FakeManualDOMParser {
@@ -2749,6 +2762,108 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(cap8AddBtn.disabled, true);
   }
 
+  async function verifyRound37ZoneSummaryParity() {
+    const hZone = makeManualHarness({ withTimeFields: true, skipAutoMount: true });
+    hZone.elements.source_timezone.value = "Asia/Shanghai";
+    hZone.timeZoneSummary.textContent = "发生地区与账务归属 · Asia/Shanghai";
+    const doc = {
+      querySelector: sel => (
+        sel.includes("scope") ? hZone.form : sel.includes("actions") ? hZone.actions :
+        sel.includes("saved-banner") ? hZone.savedBanner : sel.includes("manual-error") ? hZone.errorBox : hZone.shelf
+      ),
+      createElement: () => ({ textContent: "", dataset: {}, append() {}, setAttribute() {} }),
+    };
+    vm.runInNewContext(manualSrc, { window: hZone.window, document: doc, URL, CustomEvent: class { constructor(t) { this.type = t; } } });
+    await flush();
+    assert.equal(hZone.timeZoneSummary.textContent, "发生地区与账务归属 · Asia/Shanghai");
+    const refZone = "7".repeat(31) + "a";
+    hZone.window.TicketboxManualDrafts.save(hZone.scope, refZone, "editing", {
+      amount_major: "25.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "时代广场书店", category: "办公", spent_at: "2026-11-01T01:30", note: "",
+      time_precision: "instant", calendar_revision: "1", user_local_date: "2026-11-01",
+      source_timezone: "America/New_York", source_utc_offset_seconds: "-14400", accounting_date: "2026-11-01",
+    });
+    hZone.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refZone;
+    hZone.window.location.hash = "#manual-" + refZone;
+    hZone.window.listeners.hashchange();
+    await flush();
+    assert.equal(hZone.timeZoneSummary.textContent, "发生地区与账务归属 · America/New_York");
+  }
+
+  async function mountLegacy422Harness() {
+    const h = makeManualHarness({ withTimeFields: false, skipAutoMount: true });
+    h.form.dataset.manualDraftResult = "rejected";
+    h.elements.amount_major.value = "abc";
+    h.elements.spent_at.type = "datetime-local";
+    h.elements.spent_at.required = true;
+    const legacyDoc = {
+      querySelector: sel => (
+        sel.includes("scope") ? h.form : sel.includes("actions") ? h.actions :
+        sel.includes("saved-banner") ? h.savedBanner : sel.includes("manual-error") ? h.errorBox : h.shelf
+      ),
+      createElement: tag => ({ tagName: String(tag || "").toUpperCase(), textContent: "", dataset: {}, append() {}, setAttribute() {} }),
+    };
+    vm.runInNewContext(manualSrc, { window: h.window, document: legacyDoc, URL, CustomEvent: class { constructor(t) { this.type = t; } } });
+    await flush();
+    assert.equal(h.elements.time_precision, undefined);
+    assert.equal(h.elements.spent_at.required, true);
+    assert.equal(h.window.TicketboxManualDrafts.read(h.refA).values.time_precision, undefined);
+    return h;
+  }
+
+  async function verifyRound37Legacy422ShelfParity() {
+    const hLegacy422 = await mountLegacy422Harness();
+    const ref28Edit = "7".repeat(31) + "b";
+    const expectedTime6 = {
+      time_precision: "instant", calendar_revision: "2", user_local_date: "2026-11-01",
+      source_timezone: "America/New_York", source_utc_offset_seconds: "-14400", accounting_date: "2026-11-01",
+    };
+    hLegacy422.window.TicketboxManualDrafts.save(hLegacy422.scope, ref28Edit, "editing", {
+      amount_major: "42.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "纽约编辑草稿", category: "餐饮", spent_at: "2026-11-01T01:30", note: "原备注",
+      ...expectedTime6,
+    });
+    hLegacy422.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + ref28Edit;
+    hLegacy422.window.location.hash = "#manual-" + ref28Edit;
+    hLegacy422.window.listeners.hashchange();
+    await flush();
+    assert.equal(hLegacy422.elements.spent_at.required, false);
+    assert.equal(hLegacy422.elements.spent_at.step, "any");
+    hLegacy422.elements.note.value = "在旧422页改备注";
+    hLegacy422.form.listeners.input({ target: hLegacy422.elements.note, isTrusted: true });
+    const afterNoteEdit = hLegacy422.window.TicketboxManualDrafts.read(ref28Edit).values;
+    assert.equal(afterNoteEdit.note, "在旧422页改备注");
+    for (const [k, v] of Object.entries(expectedTime6)) assert.equal(afterNoteEdit[k], v);
+
+    const ref28Sub = "7".repeat(31) + "c";
+    hLegacy422.window.TicketboxManualDrafts.save(hLegacy422.scope, ref28Sub, "submitted", {
+      amount_major: "68.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "纽约已提交草稿", category: "交通", spent_at: "2026-11-01T01:30", note: "",
+      ...expectedTime6,
+    });
+    hLegacy422.window.fetch = async () => ({ ok: false, status: 503 });
+    hLegacy422.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + ref28Sub;
+    hLegacy422.window.location.hash = "#manual-" + ref28Sub;
+    hLegacy422.window.listeners.hashchange();
+    await flush();
+    const retryFromLegacy = { submitter: hLegacy422.submit, preventDefault() { this.prevented = true; } };
+    hLegacy422.form.listeners.submit(retryFromLegacy);
+    assert.equal(Boolean(retryFromLegacy.prevented), false);
+    assert.equal(hLegacy422.elements.client_ref.value, ref28Sub);
+    assert.equal(hLegacy422.elements.source_utc_offset_seconds.value, "-14400");
+    assert.equal(hLegacy422.elements.source_utc_offset_seconds.disabled, false);
+
+    hLegacy422.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + hLegacy422.refA;
+    hLegacy422.window.location.hash = "#manual-" + hLegacy422.refA;
+    hLegacy422.window.listeners.hashchange();
+    await flush();
+    assert.equal(hLegacy422.elements.spent_at.required, true);
+    for (const k of Object.keys(expectedTime6)) assert.equal(hLegacy422.elements[k].disabled, true);
+    hLegacy422.elements.amount_major.value = "19.90";
+    hLegacy422.form.listeners.input({ target: hLegacy422.elements.amount_major, isTrusted: true });
+    assert.equal(hLegacy422.window.TicketboxManualDrafts.read(hLegacy422.refA).values.time_precision, undefined);
+  }
+
   await verifyRound11CategoryInvariants();
   await verifyConflictedDraftNeverAutoDeletes();
   const reconciledContinueUrl = await verifyRecurringLostAckReconcileParity();
@@ -2757,6 +2872,8 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
   await verifyRound34StorageAndSurfaceBoundaries();
   await verifyRound35NativeSubmittedRetryLocks();
   await verifyRound36DstOffsetSelectAndEightFundingCap();
+  await verifyRound37ZoneSummaryParity();
+  await verifyRound37Legacy422ShelfParity();
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;

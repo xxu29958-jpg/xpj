@@ -41,6 +41,26 @@ def _manual_request_fingerprint(payload: ExpenseManualCreateRequest) -> str:
     )
 
 
+def _legacy_crlf_manual_fingerprint(payload: ExpenseManualCreateRequest) -> str | None:
+    if not payload.note or "\n" not in payload.note:
+        return None
+    crlf_note = payload.note.replace("\r\n", "\n").replace("\n", "\r\n")
+    if crlf_note == payload.note:
+        return None
+    return _manual_request_fingerprint(payload.model_copy(update={"note": crlf_note}))
+
+
+def matches_manual_request_fingerprint(
+    payload: ExpenseManualCreateRequest, stored_fingerprint: str | None
+) -> bool:
+    if not stored_fingerprint:
+        return False
+    if _manual_request_fingerprint(payload) == stored_fingerprint:
+        return True
+    legacy_fp = _legacy_crlf_manual_fingerprint(payload)
+    return legacy_fp is not None and legacy_fp == stored_fingerprint
+
+
 def _manual_receipt_key(device_id: int, client_ref: str) -> str:
     # The original Expense locator remains unchanged; its maximum length exceeds
     # the shared API key column. Namespace and hash only this storage index.

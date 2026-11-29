@@ -116,13 +116,46 @@
     });
   }
 
+  function findControl(name) {
+    return form.elements.namedItem(name) || controls.find(c => c.name === name) || null;
+  }
+
+  function ensureMissingOptionalControls(saved) {
+    drafts.optionalFields.forEach(name => {
+      if (saved[name] === undefined || findControl(name)) return;
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = "";
+      if (!input.tagName) input.tagName = "INPUT";
+      if (typeof form.appendChild === "function") form.appendChild(input);
+      controls.push(input);
+    });
+  }
+
+  function syncSpentAtConstraints() {
+    const spentInput = findControl("spent_at");
+    if (!spentInput) return;
+    const legacyTimeOnly = !findControl("time_precision") || omitted.has("time_precision");
+    spentInput.required = legacyTimeOnly;
+    if (!legacyTimeOnly && spentInput.type === "datetime-local") spentInput.step = "any";
+  }
+
+  function syncTimeDisclosureSummary() {
+    const zoneSummary = form.querySelector("[data-manual-time] .product-disclosure > summary");
+    if (!zoneSummary) return;
+    const zone = omitted.has("source_timezone") ? "" : (findControl("source_timezone")?.value || "").trim();
+    zoneSummary.textContent = "发生地区与账务归属" + (zone ? " · " + zone : "");
+  }
+
   function showSummaries() {
     form.querySelectorAll("[data-manual-value]").forEach(output => {
-      output.textContent = form.elements.namedItem(output.dataset.manualValue).value || "可选";
+      output.textContent = findControl(output.dataset.manualValue)?.value || "可选";
     });
     const time = form.querySelector("[data-manual-date-value]");
-    const name = form.elements.namedItem("time_precision")?.value === "date_only" ? "user_local_date" : "spent_at";
-    if (time) time.textContent = form.elements.namedItem(name).value.replace("T", " ") || "待填写";
+    const name = findControl("time_precision")?.value === "date_only" ? "user_local_date" : "spent_at";
+    if (time) time.textContent = (findControl(name)?.value || "").replace("T", " ") || "待填写";
+    syncTimeDisclosureSummary();
   }
 
   function restoredSelectOptionLabel(control, value) {
@@ -156,6 +189,7 @@
   }
 
   function showValues(saved) {
+    ensureMissingOptionalControls(saved);
     controls.forEach(control => {
       const value = saved[control.name] ?? "";
       control.value = value;
@@ -168,6 +202,7 @@
       if (absent) omitted.add(control.name); else omitted.delete(control.name);
       control.disabled = absent;
     });
+    syncSpentAtConstraints();
     if (saved.note) options.open = true;
     const timeDisclosure = form.querySelector("[data-manual-time] .product-disclosure");
     if (timeDisclosure && (saved.source_utc_offset_seconds || saved.accounting_date)) timeDisclosure.open = true;
@@ -468,11 +503,12 @@
     const tf = {};
     ["time_precision", "calendar_revision", "user_local_date", "source_timezone", "source_utc_offset_seconds", "accounting_date"]
       .forEach(k => { if (nativeValues[k] !== undefined) tf[k] = nativeValues[k]; });
+    const hasNativeTime = Object.keys(tf).length > 0;
     return {
       funding_accounts: resolveReconciledFundingAccounts(check),
-      spent_at: nativeValues.spent_at || "",
-      user_local_date: nativeValues.user_local_date || "",
-      time_form: Object.keys(tf).length ? {...tf, wall_time: nativeValues.spent_at || ""} : null,
+      spent_at: hasNativeTime ? (nativeValues.spent_at || "") : "",
+      user_local_date: hasNativeTime ? (nativeValues.user_local_date || "") : "",
+      time_form: hasNativeTime ? {...tf, wall_time: nativeValues.spent_at || ""} : null,
     };
   }
 
@@ -908,7 +944,7 @@
     if (tf) {
       nextValues.spent_at = tf.wall_time || nextValues.spent_at;
       ["time_precision", "calendar_revision", "user_local_date", "source_timezone", "source_utc_offset_seconds", "accounting_date"]
-        .forEach(key => { if (form.elements.namedItem(key) && tf[key] !== undefined) nextValues[key] = String(tf[key]); });
+        .forEach(key => { if (findControl(key) && tf[key] !== undefined) nextValues[key] = String(tf[key]); });
       return;
     }
     if (payload.spent_at) nextValues.spent_at = payload.spent_at;
@@ -936,7 +972,7 @@
     const topReturn = document.querySelector("[data-task-return-label]")?.closest?.("a");
     if (topReturn && payload.return_href) topReturn.href = payload.return_href;
     if (!payload.return_payment_expense_id) return;
-    let paymentInput = form.elements.namedItem("return_payment_expense_id");
+    let paymentInput = findControl("return_payment_expense_id");
     if (!paymentInput && typeof form.appendChild === "function") {
       paymentInput = document.createElement("input");
       paymentInput.type = "hidden";

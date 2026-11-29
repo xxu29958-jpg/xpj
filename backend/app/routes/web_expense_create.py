@@ -83,9 +83,9 @@ from app.services.manual_expense_draft_presenter import (
     manual_creation_ack,
     manual_draft_scope,
     manual_receipt_check_payload,
-    manual_request_fingerprint,
     read_manual_receipt_with_fingerprint,
 )
+from app.services.manual_expense_receipt import matches_manual_request_fingerprint
 from app.services.time_service import now_utc
 from app.tenants import AuthContext
 
@@ -154,7 +154,7 @@ def _verify_saved_manual_draft_values(
         return "conflict" if exc.status_code == 422 else "unproven"
     except (ValidationError, InvalidOperation):
         return "conflict"
-    return "matched" if manual_request_fingerprint(payload) == stored_fingerprint else "conflict"
+    return "matched" if matches_manual_request_fingerprint(payload, stored_fingerprint) else "conflict"
 
 
 def _manual_receipt_display_fields(receipt) -> dict[str, object]:
@@ -530,6 +530,11 @@ def _manual_expense_time_payload(spent_at: str, time_fields: dict[str, str] | No
     return {"spent_at": parsed_time}
 
 
+def _canonical_manual_note(note: str) -> str | None:
+    cleaned = (note or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    return cleaned or None
+
+
 def _manual_expense_payload(
     *,
     amount_major: str,
@@ -566,7 +571,7 @@ def _manual_expense_payload(
     common = {
         "merchant": (merchant or "").strip() or None,
         "category": (category or "").strip() or None,
-        "note": (note or "").strip() or None,
+        "note": _canonical_manual_note(note),
         **time_payload,
         "client_ref": clean_ref,
         "home_currency_code": home_currency,

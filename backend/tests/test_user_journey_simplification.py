@@ -1981,3 +1981,328 @@ def test_j3_real_edge_recurring_continue_reload_and_lost_ack_reconcile(
     assert f"payment_id={p4_id}" in outcome["afterReload4"]["returnHref"]
     assert "carried_" not in outcome["afterReload4"]["search"]
     assert outcome["fundingLandedPath"] == f"/web/expenses/{p5_id}/funding"
+
+
+def _seed_prefix_crlf_manual_receipt(
+    db, *, ledger_id: str, account_id: int, device_id: int, client_ref: str, amount_cents: int, merchant: str, cal_rev: int
+) -> int:
+    from datetime import timedelta
+
+    from app.models import ApiIdempotencyKey
+    from app.routes import web_expense_create
+    from app.services.expense_response_service import expense_to_response
+    from app.services.expense_service._create import _insert_manual_expense
+    from app.services.manual_expense_receipt import (
+        _manual_receipt_key,
+        _manual_request_fingerprint,
+        local_ref_storage_key,
+    )
+    from app.services.time_service import now_utc
+
+    base_payload = web_expense_create._manual_expense_payload(
+        amount_major=f"{amount_cents / 100:.2f}", currency_code="CNY", merchant=merchant,
+        category="餐饮", note="meal\ntrain", spent_at="2026-11-01T01:30",
+        client_ref=client_ref, home_currency="CNY",
+        time_fields={
+            "time_precision": "instant", "calendar_revision": str(cal_rev), "user_local_date": "2026-11-01",
+            "source_timezone": "America/New_York", "source_utc_offset_seconds": "-14400", "accounting_date": "2026-11-01",
+        },
+    )
+    base_payload.funding = []
+    crlf_payload = base_payload.model_copy(update={"note": "meal\r\ntrain"})
+    crlf_fp = _manual_request_fingerprint(crlf_payload)
+    expense = _insert_manual_expense(
+        db, crlf_payload, ledger_id,
+        draft_idempotency_key=local_ref_storage_key(device_id, client_ref),
+        draft_request_fingerprint=crlf_fp, actor_account_id=account_id, actor_device_id=device_id,
+    )
+    receipt = expense_to_response(db, tenant_id=ledger_id, expense=expense)
+    now = now_utc()
+    db.add(ApiIdempotencyKey(
+        tenant_id=ledger_id, idempotency_key=_manual_receipt_key(device_id, client_ref),
+        operation="create_manual_expense", target_type="expense", resource_type="expense",
+        resource_id=str(expense.id), request_fingerprint=crlf_fp, status="succeeded",
+        response_body=receipt.model_dump(mode="json"), created_at=now, completed_at=now,
+        expires_at=now + timedelta(days=30),
+    ))
+    db.commit()
+    return expense.id
+
+
+def _edge_fresh_multiline_reconcile(cdp, page, port: int, ledger_id: str) -> str:
+    new_url = f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
+    ref_fresh = _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'if (f?.dataset.manualDraftState !== "editing") return ""; '
+        'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
+        'set("merchant", "多行新提交店"); set("amount_major", "18.50"); set("category", "餐饮"); set("note", "meal\\ntrain"); '
+        'const ref = f.elements.client_ref.value; '
+        'f.addEventListener("submit", async ev => { ev.preventDefault(); '
+        'await fetch(f.action, { method: "POST", body: new FormData(f), redirect: "manual" }); window.__lostMl = 1; }, { once: true }); '
+        'f.requestSubmit(); return ref; })()',
+    )
+    _poll_edge_value(cdp, page, 'window.__lostMl ? "ok" : ""')
+    bounce = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/web/confirmed?ledger_id={ledger_id}"})
+    cdp._wait_for_document(page, bounce, f"http://127.0.0.1:{port}/web/confirmed")
+    nav_re = page.request("Page.navigate", {"url": f"{new_url}#manual-{ref_fresh}"})
+    cdp._wait_for_document(page, nav_re, f"http://127.0.0.1:{port}/web/expenses/new")
+    return _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const b = document.querySelector("[data-manual-saved-banner]"); '
+        f'return f?.dataset.manualDraftState === "editing" && b && !b.hidden && '
+        f'window.TicketboxManualDrafts.read({json.dumps(ref_fresh)}) === null ? "reconciled" : ""; }})()',
+    )
+
+
+def _edge_prefix_crlf_reconcile_and_retry(
+    cdp, page, nav_frame_id: str, port: int, cal_rev: int, ref_crlf_rec: str, ref_crlf_ret: str
+) -> dict[str, str]:
+    crlf_base = {
+        "amount_major": "26.00", "currency_code": "CNY", "home_currency_code": "CNY",
+        "merchant": "历史CRLF回执店", "category": "餐饮", "spent_at": "2026-11-01T01:30", "note": "meal\ntrain",
+        "time_precision": "instant", "calendar_revision": str(cal_rev), "user_local_date": "2026-11-01",
+        "source_timezone": "America/New_York", "source_utc_offset_seconds": "-14400", "accounting_date": "2026-11-01",
+    }
+    crlf_reconciled = _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'if (!window.__seededCrlfRec) {{ window.__seededCrlfRec = 1; d.save(scope, {json.dumps(ref_crlf_rec)}, "submitted", {json.dumps(crlf_base)}); '
+        f'location.hash = "#manual-" + {json.dumps(ref_crlf_rec)}; return ""; }} '
+        f'return f.dataset.manualDraftState === "editing" && d.read({json.dumps(ref_crlf_rec)}) === null ? "crlf_matched" : ""; }})()',
+    )
+    mutated_js = json.dumps({**crlf_base, "note": "meal\ntaxi"})
+    conflict_snap = _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'if (!window.__seededCrlfMut) {{ window.__seededCrlfMut = 1; d.save(scope, {json.dumps(ref_crlf_rec)}, "submitted", {mutated_js}); '
+        f'location.hash = "#manual-" + {json.dumps(ref_crlf_rec)}; return ""; }} '
+        f'const rec = d.read({json.dumps(ref_crlf_rec)}); '
+        f'if (!rec || rec.serverResult !== "conflict" || f.dataset.manualDraftState !== "blocked") return ""; '
+        f'const ackOk = d.acknowledge({{ scope, clientRef: {json.dumps(ref_crlf_rec)} }}); '
+        f'localStorage.removeItem(d.key({json.dumps(ref_crlf_rec)})); '
+        f'return rec.phase + "|" + rec.serverResult + "|" + String(ackOk); }})()',
+    )
+    retry_js = json.dumps({**crlf_base, "amount_major": "31.00", "merchant": "历史CRLF重试店"})
+    _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'if (!window.__seededCrlfRet) {{ window.__seededCrlfRet = 1; d.save(scope, {json.dumps(ref_crlf_ret)}, "submitted", {retry_js}); '
+        f'window.__origFetchCrlf = window.fetch; window.fetch = async () => ({{ ok: false, status: 503 }}); '
+        f'location.hash = "#manual-" + {json.dumps(ref_crlf_ret)}; return ""; }} '
+        f'if (f.dataset.manualDraftState !== "submitted" || f.querySelector("[data-manual-submit]").disabled) return ""; '
+        f'window.fetch = window.__origFetchCrlf; f.querySelector("[data-manual-submit]").click(); return "clicked"; }})()',
+    )
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    crlf_retry_acked = _poll_edge_value(
+        cdp, page,
+        f'document.readyState === "complete" && window.TicketboxManualDrafts?.read({json.dumps(ref_crlf_ret)}) === null ? "acked" : ""',
+    )
+    return {"crlfReconciled": crlf_reconciled, "conflictSnap": conflict_snap, "crlfRetryAcked": crlf_retry_acked}
+
+
+def _edge_seed_shelf_and_open_legacy_422(
+    cdp, page, nav_frame_id: str, port: int, ledger_id: str, nyc_time: dict[str, str], ref_edit: str, ref_sub: str
+) -> str:
+    new_url = f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
+    nav = page.request("Page.navigate", {"url": new_url})
+    cdp._wait_for_document(page, nav, f"http://127.0.0.1:{port}/web/expenses/new")
+    edit_draft = json.dumps({
+        "amount_major": "42.00", "currency_code": "CNY", "home_currency_code": "CNY",
+        "merchant": "纽约编辑架店", "category": "餐饮", "spent_at": "2026-11-01T01:30", "note": "初稿", **nyc_time,
+    })
+    sub_draft = json.dumps({
+        "amount_major": "68.00", "currency_code": "CNY", "home_currency_code": "CNY",
+        "merchant": "纽约重提架店", "category": "交通", "spent_at": "2026-11-01T01:30", "note": "meal\ntrain", **nyc_time,
+    })
+    zone_summary = _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'if (!window.__seededR37Shelf) {{ window.__seededR37Shelf = 1; '
+        f'd.save(scope, {json.dumps(ref_edit)}, "editing", {edit_draft}); '
+        f'd.save(scope, {json.dumps(ref_sub)}, "submitted", {sub_draft}); '
+        f'location.hash = "#manual-" + {json.dumps(ref_edit)}; return ""; }} '
+        f'if (f.elements.merchant.value !== "纽约编辑架店") return ""; '
+        f'return f.querySelector("[data-manual-time] .product-disclosure > summary")?.textContent.trim() || ""; }})()',
+    )
+    nav_clean = page.request("Page.navigate", {"url": new_url})
+    cdp._wait_for_document(page, nav_clean, f"http://127.0.0.1:{port}/web/expenses/new")
+    _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'if (f?.dataset.manualDraftState !== "editing") return ""; '
+        '["time_precision","calendar_revision","user_local_date","source_timezone","source_utc_offset_seconds","accounting_date"]'
+        '.forEach(n => f.querySelectorAll(`[name="${n}"]`).forEach(el => el.remove())); '
+        'f.elements.amount_major.value = "not-a-number"; f.elements.spent_at.value = "2026-11-02T09:00"; '
+        'f.submit(); return "posted_legacy_422"; })()',
+    )
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+    return zone_summary
+
+
+def _edge_legacy_422_shelf_actions(
+    cdp, page, nav_frame_id: str, port: int, ledger_id: str, cal_rev: int
+) -> dict[str, object]:
+    ref_edit, ref_sub = "8" * 31 + "1", "8" * 31 + "2"
+    nyc_time = {
+        "time_precision": "instant", "calendar_revision": str(cal_rev), "user_local_date": "2026-11-01",
+        "source_timezone": "America/New_York", "source_utc_offset_seconds": "-14400", "accounting_date": "2026-11-01",
+    }
+    zone_summary = _edge_seed_shelf_and_open_legacy_422(
+        cdp, page, nav_frame_id, port, ledger_id, nyc_time, ref_edit, ref_sub
+    )
+    shelf_edit_saved = json.loads(_poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const err = document.querySelector("[data-manual-error]"); '
+        f'const d = window.TicketboxManualDrafts; if (document.readyState !== "complete" || !f || !err || err.hidden) return ""; '
+        f'if (!window.__checkedLegacyDom) {{ window.__initialLegacyHasPrecision = Boolean(f.elements.namedItem("time_precision")); '
+        f'window.__checkedLegacyDom = 1; f.elements.amount_major.value = "12.00"; '
+        f'f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'const link = Array.from(document.querySelectorAll("[data-manual-draft-shelf] a"))'
+        f'.find(a => a.href.endsWith({json.dumps(ref_edit)})); if (!link) return ""; link.click(); return ""; }} '
+        f'if (f.elements.merchant.value !== "纽约编辑架店" || f.dataset.manualDraftState !== "editing") return ""; '
+        f'f.elements.note.value = "在旧422页补充"; f.elements.note.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'return JSON.stringify({{ initialHasPrecision: window.__initialLegacyHasPrecision, sameDoc: window.__checkedLegacyDom === 1, saved: d.read({json.dumps(ref_edit)}).values }}); }})()',
+    ))
+    _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'if (!window.__clickedSubFrom422) {{ window.__clickedSubFrom422 = 1; '
+        f'window.__origFetch422 = window.fetch; window.fetch = async () => ({{ ok: false, status: 503 }}); '
+        f'const link = Array.from(document.querySelectorAll("[data-manual-draft-shelf] a")).find(a => a.href.endsWith({json.dumps(ref_sub)})); '
+        f'if (!link) return ""; link.click(); return ""; }} '
+        f'if (f.dataset.manualDraftState !== "submitted" || f.querySelector("[data-manual-submit]").disabled) return ""; '
+        f'window.fetch = window.__origFetch422; f.querySelector("[data-manual-submit]").click(); return "posted"; }})()',
+    )
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    sub_acked = _poll_edge_value(
+        cdp, page,
+        f'document.readyState === "complete" && window.TicketboxManualDrafts?.read({json.dumps(ref_sub)}) === null ? "acked_sub" : ""',
+    )
+    return {
+        "zoneSummary": zone_summary, "shelfEditSaved": shelf_edit_saved,
+        "subAcked": sub_acked, "refSub": ref_sub, "expectedNycTime": nyc_time,
+    }
+
+
+def _run_edge_r37_probe(
+    edge: str, cdp, profile: Path, port: int, ledger_id: str, cal_rev: int, ref_crlf_rec: str, ref_crlf_ret: str
+) -> dict[str, object]:
+    profile.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [
+            edge, "--headless=new", "--window-size=1440,900", "--disable-background-networking",
+            "--disable-gpu", "--no-first-run", "--remote-allow-origins=*", "--remote-debugging-port=0",
+            f"--user-data-dir={profile}", "about:blank",
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    page = browser_ep = None
+    try:
+        dt_port, browser_path = cdp._wait_for_devtools(profile, proc)
+        browser_ep = f"ws://127.0.0.1:{dt_port}{browser_path}"
+        page = cdp._WebSocket(cdp._page_websocket(dt_port))
+        page.request("Page.enable")
+        page.request("Page.setLifecycleEventsEnabled", {"enabled": True})
+        nav = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/__test_r37_edge_session"})
+        cdp._wait_for_document(page, nav, f"http://127.0.0.1:{port}/web/expenses/new")
+        frame_id = str(nav["frameId"])
+        fresh_reconciled = _edge_fresh_multiline_reconcile(cdp, page, port, ledger_id)
+        part_crlf = _edge_prefix_crlf_reconcile_and_retry(
+            cdp, page, frame_id, port, cal_rev, ref_crlf_rec, ref_crlf_ret
+        )
+        part_422 = _edge_legacy_422_shelf_actions(cdp, page, frame_id, port, ledger_id, cal_rev)
+        return {"freshReconciled": fresh_reconciled, **part_crlf, **part_422}
+    finally:
+        cdp._stop_edge(proc, page=page, browser_endpoint=browser_ep)
+
+
+def _assert_r37_edge_and_db_outcome(outcome: dict[str, object], ledger_id: str, device_id: int) -> None:
+    assert outcome["freshReconciled"] == "reconciled"
+    assert outcome["crlfReconciled"] == "crlf_matched"
+    assert outcome["conflictSnap"] == "blocked|conflict|false"
+    assert outcome["crlfRetryAcked"] == "acked"
+    assert outcome["zoneSummary"] == "发生地区与账务归属 · America/New_York"
+    assert outcome["shelfEditSaved"]["initialHasPrecision"] is False
+    assert outcome["shelfEditSaved"]["sameDoc"] is True
+    saved_edit = outcome["shelfEditSaved"]["saved"]
+    assert saved_edit["note"] == "在旧422页补充"
+    for key, val in outcome["expectedNycTime"].items():
+        assert saved_edit[key] == val, f"{key}: {saved_edit.get(key)} != {val}"
+    assert outcome["subAcked"] == "acked_sub"
+    with SessionLocal() as db:
+        rows = db.scalars(select(Expense).where(Expense.tenant_id == ledger_id).order_by(Expense.id.asc())).all()
+        assert [(r.merchant, r.amount_cents, r.note) for r in rows] == [
+            ("历史CRLF回执店", 2600, "meal\r\ntrain"),
+            ("历史CRLF重试店", 3100, "meal\r\ntrain"),
+            ("多行新提交店", 1850, "meal\ntrain"),
+            ("纽约重提架店", 6800, "meal\ntrain"),
+        ]
+        nyc_sub = rows[3]
+        assert nyc_sub.draft_idempotency_key == f"{device_id}:{outcome['refSub']}"
+        assert nyc_sub.source_timezone == "America/New_York"
+        assert nyc_sub.source_utc_offset_seconds == -14400
+        assert nyc_sub.accounting_date == date(2026, 11, 1)
+
+
+def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
+    installed_web: _InstalledWeb, tmp_path: Path
+) -> None:
+    from app.models import AuthToken
+    from app.services.identity_service import hash_secret
+    from app.services.ledger_calendar_service import current_calendar
+
+    ledger_id = installed_web.shared_ledger_id
+    session_token = _connect_local_session(installed_web, ledger_id=ledger_id, next_url="/web/expenses/new")
+    ref_crlf_rec, ref_crlf_ret = "9" * 31 + "1", "9" * 31 + "2"
+    with SessionLocal() as db:
+        resolve_write_capability(db)
+        tok = db.scalar(select(AuthToken).where(AuthToken.token_hash == hash_secret(session_token)))
+        assert tok is not None and tok.device_id is not None
+        cal_rev, device_id = current_calendar(db, ledger_id=ledger_id).revision, tok.device_id
+        _seed_prefix_crlf_manual_receipt(
+            db, ledger_id=ledger_id, account_id=tok.account_id, device_id=device_id,
+            client_ref=ref_crlf_rec, amount_cents=2600, merchant="历史CRLF回执店", cal_rev=cal_rev,
+        )
+        _seed_prefix_crlf_manual_receipt(
+            db, ledger_id=ledger_id, account_id=tok.account_id, device_id=device_id,
+            client_ref=ref_crlf_ret, amount_cents=3100, merchant="历史CRLF重试店", cal_rev=cal_rev,
+        )
+    edge, cdp = browser_runtime._discover_database_browser(), browser_runtime._edge_cdp()
+    initial_path = f"/web/expenses/new?ledger_id={ledger_id}"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+        @app.get("/__test_r37_edge_session")
+        def _test_r37_edge_session():
+            resp = Response(status_code=303, headers={"Location": initial_path})
+            set_session_cookie(resp, session_token)
+            return resp
+
+        with (
+            patch.dict(os.environ, {"XPJ_EXTRA_LOOPBACK_HOSTS": f"127.0.0.1:{port}"}),
+            patch("app.main.start_fx_rate_scheduler", return_value=None),
+        ):
+            server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+            thread = threading.Thread(target=lambda: server.run(sockets=[listener]), daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 10
+                while not server.started and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                outcome = _run_edge_r37_probe(
+                    edge, cdp, tmp_path / "edge-r37", port, ledger_id, cal_rev, ref_crlf_rec, ref_crlf_ret
+                )
+            finally:
+                app.routes[:] = [r for r in app.routes if getattr(r, "path", "") != "/__test_r37_edge_session"]
+                server.should_exit = True
+                thread.join(timeout=5)
+    _assert_r37_edge_and_db_outcome(outcome, ledger_id, device_id)
