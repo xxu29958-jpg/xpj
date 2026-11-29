@@ -18,6 +18,7 @@ from app.routes._web_expense_return_context import (
     ExpenseReturnContext,
     edit_context_params,
     flow_href,
+    return_href,
 )
 from app.routes._web_funding import funding_options
 from app.routes.web_common import _web_redirect
@@ -220,28 +221,7 @@ def manual_continue_success_response(
         created.original_amount_minor, created.original_currency_code
     )
     saved_summary = f"{summary_amount} · {(created.merchant or '').strip() or '未填写商家'}"
-    if _requests_inline_json(request):
-        fresh_time = time_form_projection(
-            time_form_values(
-                SimpleNamespace(expense_time=now_utc().replace(microsecond=0)),
-                current_calendar(db, ledger_id=selected_id),
-            )
-        )
-        return JSONResponse(
-            content={
-                "ack": ack,
-                "next_client_ref": uuid4().hex,
-                "spent_at": fresh_time["wall_time"],
-                "user_local_date": fresh_time["user_local_date"],
-                "time_form": fresh_time,
-                "funding_accounts": funding_options(db, auth),
-                "recent_merchants": list_recent_merchants(db, selected_id),
-                "saved_summary": saved_summary,
-                "detail_href": detail_href,
-            },
-            headers={"Cache-Control": "no-store"},
-        )
-    return bounded_web_redirect(
+    next_redirect = bounded_web_redirect(
         "/web/expenses/new",
         selected_id,
         origin_len=origin_len,
@@ -254,6 +234,40 @@ def manual_continue_success_response(
             category_choice=category_choice,
         ),
     )
+    if _requests_inline_json(request):
+        next_return_href = (
+            bounded_href(
+                return_href(ledger_id=selected_id, default_path="/web/confirmed", **return_fields),
+                f"/web/confirmed?ledger_id={selected_id}",
+                origin_len=origin_len,
+            )
+            if return_fields
+            else f"/web/confirmed?ledger_id={selected_id}"
+        )
+        fresh_time = time_form_projection(
+            time_form_values(
+                SimpleNamespace(expense_time=now_utc().replace(microsecond=0)),
+                current_calendar(db, ledger_id=selected_id),
+            )
+        )
+        return JSONResponse(
+            content={
+                "ack": ack,
+                "next_client_ref": uuid4().hex,
+                "continue_href": next_redirect.headers["location"],
+                "return_href": next_return_href,
+                "return_payment_expense_id": return_fields.get("return_payment_expense_id", ""),
+                "spent_at": fresh_time["wall_time"],
+                "user_local_date": fresh_time["user_local_date"],
+                "time_form": fresh_time,
+                "funding_accounts": funding_options(db, auth),
+                "recent_merchants": list_recent_merchants(db, selected_id),
+                "saved_summary": saved_summary,
+                "detail_href": detail_href,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    return next_redirect
 
 
 def _apply_carried_receipt_values(
@@ -303,12 +317,26 @@ def carried_manual_query_values(
         values["category"] = raw_category[:64]
     _apply_carried_receipt_values(
         values,
-        raw_ref=(params.get("carried_from_ref") or "").strip(),
+        raw_ref=params.get("carried_from_ref") or "",
         db=db,
         selected_id=selected_id,
         auth=auth,
     )
     return values
+
+
+def initial_manual_form_values(
+    request: Request,
+    db: Session,
+    *,
+    selected_id: str,
+    auth: AuthContext,
+    return_context: ExpenseReturnContext,
+) -> dict[str, str]:
+    carried = carried_manual_query_values(request, db, selected_id=selected_id, auth=auth)
+    if carried:
+        return carried
+    return recurring_commitment_values(db, selected_id, return_context)
 
 
 def _is_native_manual_category(

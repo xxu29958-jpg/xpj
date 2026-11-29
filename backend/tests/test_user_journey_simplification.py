@@ -443,6 +443,120 @@ def test_j3_manual_continue_and_recent_merchants_keep_ledger_and_idempotency_bou
         ).all()
         assert [r.amount_cents for r in long_rows_2] == [3300, 4400]
 
+    # R29-A1 + Auditor B #1 + NIT #1: Entering from recurring_occurrence ("记录本期付款") prefills planned
+    # merchant/currency/amount on initial GET, and native "记下，再记一笔" preserves the user-edited 255-char
+    # merchant + currency + category (even >4,096 via carried_from_ref), clears amount_major, keeps the
+    # recurring occurrence return link with payment_id, and rejects whitespace-padded carried_from_ref!
+    from uuid import uuid4 as _uuid4
+
+    from tests._runtime_protocol import current_protocol_headers
+
+    api_headers = current_protocol_headers({"Authorization": f"Bearer {session_token}"})
+    rec_series = installed_web.browser.post(
+        "/api/recurring/items",
+        headers={**api_headers, "Idempotency-Key": str(_uuid4())},
+        json={
+            "home_currency_code": "USD",
+            "merchant": "海外订阅",
+            "baseline_amount_cents": 2000,
+            "next_expected_date": "2026-08-15",
+        },
+    )
+    assert rec_series.status_code == 201, rec_series.text
+    rec_series_id = rec_series.json()["public_id"]
+    rec_query_150 = "固" * 150
+    rec_cat_64 = "订" * 64
+    rec_long_merchant = "店" * 255
+    rec_init_href = (
+        "/web/expenses/new?"
+        + urlencode({
+            "ledger_id": installed_web.shared_ledger_id,
+            "return_to": "recurring_occurrence",
+            "return_recurring_public_id": rec_series_id,
+            "return_month": "2026-08",
+            "return_query": rec_query_150,
+        })
+    )
+    rec_init_page = installed_web.browser.get(rec_init_href, headers=native_headers)
+    assert rec_init_page.status_code == 200
+    assert re.search(r'<input[^>]*id="manual-expense-merchant"[^>]*value="海外订阅"', rec_init_page.text)
+    assert re.search(r'<input[^>]*id="manual-expense-amount"[^>]*value="20\.00"', rec_init_page.text)
+    assert re.search(r'<option value="USD" selected>', rec_init_page.text)
+
+    rec_init_hidden = _unescaped_hidden_fields(rec_init_page.text)
+    rec_post_1 = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **rec_init_hidden,
+            "amount_major": "12.00",
+            "currency_code": "CNY",
+            "merchant": rec_long_merchant,
+            "category": rec_cat_64,
+            "spent_at": "2026-08-16T10:00",
+            "note": "",
+            "after_save": "continue",
+        },
+        headers={**native_headers, "Accept": "text/html,application/xhtml+xml"},
+        follow_redirects=False,
+    )
+    assert rec_post_1.status_code == 303
+    rec_loc_1 = rec_post_1.headers["location"]
+    assert len("http://127.0.0.1:54321" + rec_loc_1) <= 4096
+    rec_loc_1_qs = parse_qs(urlsplit(rec_loc_1).query)
+    assert rec_loc_1_qs.get("return_to") == ["recurring_occurrence"]
+    assert rec_loc_1_qs.get("return_recurring_public_id") == [rec_series_id]
+    assert rec_loc_1_qs.get("carried_currency") == ["CNY"]
+    assert rec_loc_1_qs.get("carried_from_ref") == [rec_init_hidden["client_ref"]]
+    first_payment_id = rec_loc_1_qs.get("return_payment_expense_id", [""])[0]
+    assert first_payment_id.isdigit()
+
+    # Whitespace-padded carried_from_ref must not match receipt (Auditor B NIT #1):
+    padded_ref_page = installed_web.browser.get(
+        f"/web/expenses/new?ledger_id={installed_web.shared_ledger_id}&carried_from_ref=%20{rec_init_hidden['client_ref']}%20",
+        headers=native_headers,
+    )
+    assert padded_ref_page.status_code == 200
+    assert rec_long_merchant not in padded_ref_page.text
+
+    rec_next_page = installed_web.browser.get(rec_loc_1, headers=native_headers)
+    assert rec_next_page.status_code == 200
+    rec_next_merch = re.search(r'<input[^>]*id="manual-expense-merchant"[^>]*value="([^"]*)"', rec_next_page.text)
+    rec_next_amt = re.search(r'<input[^>]*id="manual-expense-amount"[^>]*value="([^"]*)"', rec_next_page.text)
+    rec_next_cat = re.search(r'<input[^>]*id="manual-expense-category"[^>]*value="([^"]*)"', rec_next_page.text)
+    assert rec_next_merch is not None and rec_next_merch.group(1) == rec_long_merchant
+    assert rec_next_amt is not None and rec_next_amt.group(1) == ""
+    assert rec_next_cat is not None and rec_next_cat.group(1) == rec_cat_64
+    assert re.search(r'<option value="CNY" selected>', rec_next_page.text)
+    assert not re.search(r'<option value="USD" selected>', rec_next_page.text)
+    assert f"/web/recurring/{rec_series_id}/occurrence?" in rec_next_page.text
+    assert f"payment_id={first_payment_id}" in rec_next_page.text
+
+    rec_next_hidden = _unescaped_hidden_fields(rec_next_page.text)
+    rec_post_2 = installed_web.browser.post(
+        "/web/expenses/new",
+        data={
+            **rec_next_hidden,
+            "amount_major": "55.00",
+            "currency_code": "CNY",
+            "merchant": rec_next_merch.group(1),
+            "category": rec_next_cat.group(1),
+            "spent_at": "2026-08-16T10:05",
+            "note": "",
+            "after_save": "",
+        },
+        headers={**native_headers, "Accept": "text/html,application/xhtml+xml"},
+        follow_redirects=False,
+    )
+    assert rec_post_2.status_code == 303
+    with SessionLocal() as db:
+        rec_rows = db.scalars(
+            select(Expense).where(
+                Expense.tenant_id == installed_web.shared_ledger_id,
+                Expense.merchant == rec_long_merchant,
+            ).order_by(Expense.id.asc())
+        ).all()
+        assert [r.amount_cents for r in rec_rows] == [1200, 5500]
+
 
 def test_j4_owner_pairing_exposes_csp_safe_copy_controls(installed_web: _InstalledWeb) -> None:
     owner_page = installed_web.browser.get("/owner/pairing")
@@ -1084,6 +1198,54 @@ def _assert_null_intent_learning_cleanup(
     assert 'data-recent-merchant="独次会所" data-recent-category="交通"' in final_page.text
 
 
+def _record_cdp_doc_event(
+    event: dict[str, object],
+    *,
+    frame_id: str,
+    url_prefix: str,
+    methods_by_req: dict[str, str],
+    doc_info: dict[str, tuple[str, int]],
+) -> None:
+    params = event.get("params")
+    if not isinstance(params, dict) or params.get("type") != "Document":
+        return
+    req_id = str(params["requestId"])
+    if event.get("method") == "Network.requestWillBeSent":
+        methods_by_req[req_id] = str(params["request"]["method"])
+    elif event.get("method") == "Network.responseReceived":
+        resp = params["response"]
+        if params.get("frameId") == frame_id and str(resp["url"]).startswith(url_prefix):
+            doc_info[str(params["loaderId"])] = (methods_by_req.get(req_id, ""), int(resp["status"]))
+
+
+def _wait_for_document_http_status(page, frame_id: str, url_prefix: str, *, timeout: float) -> tuple[str, int]:
+    deadline = time.monotonic() + timeout
+    loader_id: str | None = None
+    methods_by_req: dict[str, str] = {}
+    doc_info: dict[str, tuple[str, int]] = {}
+    while (remaining := deadline - time.monotonic()) > 0:
+        event = page._next_event(remaining)
+        if event is None:
+            break
+        _record_cdp_doc_event(
+            event, frame_id=frame_id, url_prefix=url_prefix, methods_by_req=methods_by_req, doc_info=doc_info
+        )
+        params = event.get("params")
+        if not isinstance(params, dict):
+            continue
+        if event.get("method") == "Page.frameNavigated":
+            frame = params["frame"]
+            if frame.get("id") == frame_id:
+                loader_id = str(frame["loaderId"]) if str(frame["url"]).startswith(url_prefix) else None
+        elif (
+            event.get("method") == "Page.lifecycleEvent"
+            and loader_id is not None
+            and (params.get("frameId"), params.get("loaderId"), params.get("name")) == (frame_id, loader_id, "load")
+        ):
+            return doc_info.get(loader_id, ("", 0))
+    raise AssertionError("Main-document navigation with HTTP status timed out")
+
+
 def _run_edge_legacy_funding_unlock_probe(
     edge: str, cdp, profile: Path, port: int, fund_pub: str, fund_ver: int
 ) -> dict[str, object]:
@@ -1204,9 +1366,11 @@ def _run_edge_legacy_funding_unlock_probe(
             'if (f.elements.note.value !== "只改备注不丢86.40" || inp.value !== "" || !btn.textContent.includes("86.40 CNY")) return ""; '
             'return "reloaded_ok"; })()'
         )
+        page.request("Network.enable")
+        page._events.clear()
         cdp._evaluate_script(page, 'document.querySelector("[data-manual-submit]").click(); "clicked_unconfirmed_8640"')
-        assert page.wait_for_document(
-            str(nav["frameId"]), f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0
+        unconfirmed_method, unconfirmed_status = _wait_for_document_http_status(
+            page, str(nav["frameId"]), f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0
         )
         r27_recovered = poll(
             '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
@@ -1240,6 +1404,7 @@ def _run_edge_legacy_funding_unlock_probe(
         return {
             "submittedPreserved": sub_val == "true",
             "explicitRestored": exp_val,
+            "unconfirmedNativePostHttp": f"{unconfirmed_method}:{unconfirmed_status}",
             "r27RecoveredAfterNoteEdit": r27_recovered,
             "legacyUnlocked": json.loads(leg_val),
             "postSubmit": post_submit,
@@ -1322,6 +1487,7 @@ def test_j3_real_edge_legacy_cross_currency_draft_sanitizes_after_web_lock_unloc
     assert result == {
         "submittedPreserved": True,
         "explicitRestored": "86.40|86.40",
+        "unconfirmedNativePostHttp": "POST:422",
         "r27RecoveredAfterNoteEdit": "86.40|86.40|true|true",
         "legacyUnlocked": {"raw": "", "input": "", "hasFieldsetAncestor": True},
         "postSubmit": "empty_snapshot_422",

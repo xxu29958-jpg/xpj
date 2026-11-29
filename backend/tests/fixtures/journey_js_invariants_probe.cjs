@@ -805,6 +805,13 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
   await flush();
   assert.equal(intHolder.querySelector("[data-funding-confirm-legacy]"), null);
   assert.equal(JSON.parse(hInt.window.TicketboxManualDrafts.read(refReplaceCross).values.funding_json)[0].account_amount, "90.00");
+  // R29-N1: Subsequently clearing "90.00" -> "" must NOT re-show the stale "原草稿已填 86.40，请确认或重填" placeholder:
+  replaceInput.value = "";
+  replaceInput.listeners.input();
+  hInt.form.listeners.input({ target: hInt.elements.funding_json });
+  await flush();
+  assert.equal(replaceInput.placeholder || "", "");
+  assert.equal(intHolder.querySelector("[data-funding-confirm-legacy]"), null);
 
   async function verifyRound11CategoryInvariants() {
     const hCat = makeManualHarness({ seedRecentChip: true });

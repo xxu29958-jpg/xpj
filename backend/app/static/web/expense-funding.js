@@ -109,7 +109,11 @@
       const legacyBtn = key === "account_amount" ? legacyAmountPrompt(part) : null;
       input.addEventListener("input", () => {
         handleAmountInput(part, key, input.value);
-        if (legacyBtn && input.value.trim() !== "") legacyBtn.remove();
+        if (legacyBtn && input.value.trim() !== "") {
+          legacyBtn.remove();
+          input.placeholder = "";
+          if (typeof input.removeAttribute === "function") input.removeAttribute("placeholder");
+        }
       });
       labelFn(text, input);
       if (legacyBtn) row.append(legacyBtn);

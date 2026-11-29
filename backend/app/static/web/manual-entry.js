@@ -349,12 +349,16 @@
     return record.phase === "submitted" || record.phase === "blocked";
   }
 
-  function resetToNextDraft(nextValues, nextRef) {
+  function resetToNextDraft(nextValues, nextRef, nextUrl) {
     showValues(nextValues);
     retained = false;
-    const baseUrl = new URL(window.location.href);
-    baseUrl.hash = "";
-    window.history.replaceState(null, "", baseUrl);
+    if (nextUrl) {
+      window.history.replaceState(null, "", nextUrl);
+    } else {
+      const baseUrl = new URL(window.location.href);
+      baseUrl.hash = "";
+      window.history.replaceState(null, "", baseUrl);
+    }
     activate(nextRef || freshClientRef(), false);
   }
 
@@ -726,6 +730,21 @@
     return nextValues;
   }
 
+  function syncContinueOrigin(payload, nextValues) {
+    const topReturn = document.querySelector("[data-task-return-label]")?.closest?.("a");
+    if (topReturn && payload.return_href) topReturn.href = payload.return_href;
+    if (!payload.return_payment_expense_id) return;
+    let paymentInput = form.elements.namedItem("return_payment_expense_id");
+    if (!paymentInput && typeof form.appendChild === "function") {
+      paymentInput = document.createElement("input");
+      paymentInput.type = "hidden";
+      paymentInput.name = "return_payment_expense_id";
+      form.appendChild(paymentInput);
+      controls.push(paymentInput);
+    }
+    if (paymentInput) nextValues.return_payment_expense_id = String(payload.return_payment_expense_id);
+  }
+
   function applyContinueSuccess(payload, submittedSnapshot) {
     if (!drafts.acknowledge(payload.ack)) {
       posting = false;
@@ -741,7 +760,9 @@
     updateRecentMerchantChips(payload.recent_merchants);
     renderShelf();
     showSavedBanner("已记下 " + payload.saved_summary + "，继续记下一笔", payload.detail_href);
-    resetToNextDraft(buildContinuedDraftValues(submittedSnapshot, payload), payload.next_client_ref);
+    const nextValues = buildContinuedDraftValues(submittedSnapshot, payload);
+    syncContinueOrigin(payload, nextValues);
+    resetToNextDraft(nextValues, payload.next_client_ref, payload.continue_href);
     window.setTimeout(() => {
       const amountField = form.elements.namedItem("amount_major");
       if (amountField) amountField.focus();
