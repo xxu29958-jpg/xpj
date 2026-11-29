@@ -1721,8 +1721,9 @@ def _edge_recurring_result_and_single_save_steps(
         'funding: f.elements.funding_json.value, paymentInput: f.elements.return_payment_expense_id?.value || "", '
         'returnHref: a?.getAttribute("href") || "", search: location.search }); })()',
     ))
-    # R35-A1 / R35-B1 in Real Edge: seed a submitted single-save draft, activate via hashchange with fetch blocked (503),
-    # click "继续原提交" while Storage.setItem throws, and assert currency_code.disabled===true & state==="submitted"!
+    # R35-A1 / R35-B1 + R36-A1 / R36-B1 in Real Edge: seed a submitted single-save draft WITH DST offset -14400
+    # (absent from initial page's <select name="source_utc_offset_seconds">!), activate via hashchange with fetch 503,
+    # verify storage-failure keeps locks, THEN restore storage and verify native "继续原提交" succeeds with -14400 preserved!
     locked_select_check = _poll_edge_value(
         cdp, page,
         '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
@@ -1730,18 +1731,26 @@ def _edge_recurring_result_and_single_save_steps(
         'const rSub = "6".repeat(32); '
         'if (!window.__seededR35) { window.__seededR35 = 1; '
         'd.save(scope, rSub, "submitted", { amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY", '
-        'merchant: "边缘锁定店", category: "餐饮", spent_at: f.elements.spent_at.value, note: "" }); '
+        'merchant: "边缘锁定店", category: "餐饮", spent_at: "2026-11-01T01:30", note: "", '
+        'time_precision: "instant", calendar_revision: f.elements.calendar_revision.value, user_local_date: "2026-11-01", '
+        'source_timezone: "America/New_York", source_utc_offset_seconds: "-14400", accounting_date: "2026-11-01" }); '
         'window.__origFetchR35 = window.fetch; window.fetch = async () => ({ ok: false, status: 503 }); '
         'location.hash = "#manual-" + rSub; return ""; } '
         'if (f.dataset.manualDraftState !== "submitted" || f.querySelector("[data-manual-submit]").disabled) return ""; '
         'const origSet = Storage.prototype.setItem; '
         'Storage.prototype.setItem = function () { throw new DOMException("quota", "QuotaExceededError"); }; '
         'f.querySelector("[data-manual-submit]").click(); '
-        'Storage.prototype.setItem = origSet; window.fetch = window.__origFetchR35; '
-        'const out = [f.dataset.manualDraftState, String(f.elements.currency_code.disabled), String(f.elements.amount_major.readOnly)].join("|"); '
-        'd.acknowledge({ scope, clientRef: rSub }); history.replaceState(null, "", location.pathname + location.search); return out; })()',
+        'Storage.prototype.setItem = origSet; '
+        'const lockedSnap = [f.dataset.manualDraftState, String(f.elements.currency_code.disabled), '
+        'String(f.elements.source_utc_offset_seconds.disabled), f.elements.source_utc_offset_seconds.value, '
+        'String(f.elements.amount_major.readOnly)].join("|"); '
+        'let retryAllowed = false; f.addEventListener("submit", ev => { ev.preventDefault(); retryAllowed = f.dataset.manualDraftState === "submitting"; }, { once: true }); '
+        'f.querySelector("[data-manual-submit]").click(); '
+        'const finalSnap = lockedSnap + "|" + String(retryAllowed) + "|" + f.elements.source_utc_offset_seconds.value; '
+        'window.fetch = window.__origFetchR35; '
+        'd.acknowledge({ scope, clientRef: rSub }); history.replaceState(null, "", location.pathname + location.search); return finalSnap; })()',
     )
-    assert locked_select_check == "submitted|true|true", locked_select_check
+    assert locked_select_check == "submitted|true|true|-14400|true|true|-14400", locked_select_check
     page.request("Page.reload", {"ignoreCache": True})
     assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
     _poll_edge_value(cdp, page, 'document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing" ? "ready_for_p5" : ""')

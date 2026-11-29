@@ -419,6 +419,7 @@ def _manual_expense_context(
         "return_month",
         "return_recurring_public_id",
         "return_payment_expense_id",
+        "return_payment_month",
         "return_filter", "return_page", "return_tag", "return_query", "return_category", "return_home_currency_code",
     ):
         return_fields.setdefault(name, "")

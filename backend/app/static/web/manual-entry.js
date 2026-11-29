@@ -125,19 +125,52 @@
     if (time) time.textContent = form.elements.namedItem(name).value.replace("T", " ") || "待填写";
   }
 
+  function restoredSelectOptionLabel(control, value) {
+    if (control.name === "source_utc_offset_seconds" && value !== "" && Number.isFinite(Number(value))) {
+      return formatUtcOffsetLabel(Number(value), true);
+    }
+    if (control.name === "currency_code" && value === "") return "原币种待核对";
+    return value ? value + "（原选择）" : "";
+  }
+
+  function pruneStaleRestoredOptions(control, keepValue) {
+    if (typeof control.querySelectorAll !== "function") return;
+    control.querySelectorAll("[data-restored-option]").forEach(opt => {
+      if (opt.value !== keepValue && typeof opt.remove === "function") opt.remove();
+    });
+  }
+
+  function ensureSelectOption(control, value) {
+    if (control.tagName !== "SELECT" || typeof control.appendChild !== "function") return;
+    pruneStaleRestoredOptions(control, value);
+    const hasMatch = control.options
+      ? Array.from(control.options).some(opt => opt.value === value)
+      : control.value === value;
+    if (hasMatch) return;
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = restoredSelectOptionLabel(control, value);
+    if (opt.dataset) opt.dataset.restoredOption = "1";
+    control.appendChild(opt);
+    control.value = value;
+  }
+
   function showValues(saved) {
     controls.forEach(control => {
       const value = saved[control.name] ?? "";
       control.value = value;
-      if (control.type === "datetime-local" && control.value !== value) {
+      if ((control.type === "datetime-local" || control.type === "date") && control.value !== value) {
         control.type = "text";
         control.value = value;
       }
+      ensureSelectOption(control, value);
       const absent = drafts.optionalFields.includes(control.name) && saved[control.name] === undefined;
       if (absent) omitted.add(control.name); else omitted.delete(control.name);
       control.disabled = absent;
     });
     if (saved.note) options.open = true;
+    const timeDisclosure = form.querySelector("[data-manual-time] .product-disclosure");
+    if (timeDisclosure && (saved.source_utc_offset_seconds || saved.accounting_date)) timeDisclosure.open = true;
     manualCategorySelected = saved.category_manual === "1" || saved.category_choice === "manual";
     if (categoryOneOff) categoryOneOff.checked = saved.category_choice === "one_off";
     syncCategoryButtons(saved.category || "");
@@ -165,6 +198,7 @@
       removeFile.hidden = !form.elements.namedItem("original_file").value;
     }
     syncContinueAvailability();
+    form.dispatchEvent(new CustomEvent("ticketbox:funding-state"));
   }
 
   function blocked(message) {

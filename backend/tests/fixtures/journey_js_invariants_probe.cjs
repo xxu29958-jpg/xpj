@@ -2657,6 +2657,98 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(hSubNoFetch.submit.disabled, false);
   }
 
+  function attachHtmlSelectSemantics(selectControl, initialValues) {
+    const opts = initialValues.map(v => ({ value: v, textContent: v, dataset: {}, remove() {} }));
+    let selectedIndex = opts.length ? 0 : -1;
+    Object.defineProperty(selectControl, "options", { get: () => opts });
+    Object.defineProperty(selectControl, "value", {
+      get: () => (selectedIndex >= 0 && opts[selectedIndex] ? opts[selectedIndex].value : ""),
+      set: v => {
+        const str = String(v);
+        selectedIndex = opts.findIndex(o => o.value === str);
+      },
+    });
+    selectControl.appendChild = opt => {
+      opt.remove = () => {
+        const idx = opts.indexOf(opt);
+        if (idx >= 0) {
+          opts.splice(idx, 1);
+          if (selectedIndex >= opts.length) selectedIndex = opts.length - 1;
+        }
+      };
+      opts.push(opt);
+    };
+    selectControl.querySelectorAll = sel => (
+      sel === "[data-restored-option]" ? opts.filter(o => o.dataset?.restoredOption === "1") : []
+    );
+  }
+
+  async function verifyRound36DstOffsetSelectAndEightFundingCap() {
+    // R36-A1 / R36-B1 (a): Reopening an editing draft with DST offset -14400 on a page that only offers ["", "-18000"]
+    // preserves -14400 even when the user edits only the note:
+    const hDstEdit = makeManualHarness({ withTimeFields: true });
+    attachHtmlSelectSemantics(hDstEdit.elements.source_utc_offset_seconds, ["", "-18000"]);
+    await flush();
+    const refDstEdit = "4".repeat(32);
+    hDstEdit.window.TicketboxManualDrafts.save(hDstEdit.scope, refDstEdit, "editing", {
+      amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "纽约夏令时店", category: "餐饮", spent_at: "2026-11-01T01:30", note: "原备注",
+      time_precision: "instant", calendar_revision: "1", user_local_date: "2026-11-01",
+      source_timezone: "America/New_York", source_utc_offset_seconds: "-14400", accounting_date: "2026-11-01",
+    });
+    hDstEdit.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refDstEdit;
+    hDstEdit.window.location.hash = "#manual-" + refDstEdit;
+    hDstEdit.window.listeners.hashchange();
+    await flush();
+    assert.equal(hDstEdit.elements.source_utc_offset_seconds.value, "-14400");
+    assert.ok(Array.from(hDstEdit.elements.source_utc_offset_seconds.options).some(o => o.value === "-14400" && o.textContent.includes("UTC −04:00（原选择）")));
+    hDstEdit.elements.note.value = "次日补充备注";
+    hDstEdit.form.listeners.input({ target: hDstEdit.elements.note, isTrusted: true });
+    assert.equal(hDstEdit.window.TicketboxManualDrafts.read(refDstEdit).values.source_utc_offset_seconds, "-14400");
+    assert.equal(hDstEdit.window.TicketboxManualDrafts.read(refDstEdit).values.note, "次日补充备注");
+
+    // R36-A1 / R36-B1 (b): Reopening a submitted draft with DST offset -14400 on a winter-time page (["", "-18000"])
+    // allows native "继续原提交" retry with exact client_ref and -14400 (no submitted_snapshot_is_immutable error):
+    const refDstSub = "3".repeat(31) + "a";
+    hDstEdit.window.TicketboxManualDrafts.save(hDstEdit.scope, refDstSub, "submitted", {
+      amount_major: "18.50", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "纽约已提店", category: "餐饮", spent_at: "2026-11-01T01:30", note: "",
+      time_precision: "instant", calendar_revision: "1", user_local_date: "2026-11-01",
+      source_timezone: "America/New_York", source_utc_offset_seconds: "-14400", accounting_date: "2026-11-01",
+    });
+    hDstEdit.window.fetch = async () => ({ ok: false, status: 503 });
+    hDstEdit.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refDstSub;
+    hDstEdit.window.location.hash = "#manual-" + refDstSub;
+    hDstEdit.window.listeners.hashchange();
+    await flush();
+    assert.equal(hDstEdit.form.dataset.manualDraftState, "submitted");
+    assert.equal(hDstEdit.elements.source_utc_offset_seconds.value, "-14400");
+    assert.equal(hDstEdit.elements.source_utc_offset_seconds.disabled, true);
+    const dstSubRetry = { submitter: hDstEdit.submit, preventDefault() { this.prevented = true; } };
+    hDstEdit.form.listeners.submit(dstSubRetry);
+    assert.equal(Boolean(dstSubRetry.prevented), false);
+    assert.equal(hDstEdit.elements.client_ref.value, refDstSub);
+    assert.equal(hDstEdit.elements.source_utc_offset_seconds.disabled, false);
+    assert.equal(hDstEdit.elements.source_utc_offset_seconds.value, "-14400");
+
+    // R36-N1: When an editing form has 8 funding rows and initial submit hits a storage error,
+    // readOnly(false) dispatches ticketbox:funding-state so [data-funding-add] stays disabled at the 8-part cap:
+    const hCap8 = makeManualHarness({ throwOnPersist: true });
+    await flush();
+    let fundingStateDispatches = 0;
+    const cap8AddBtn = { disabled: true };
+    hCap8.form.addEventListener("ticketbox:funding-state", () => {
+      fundingStateDispatches += 1;
+      cap8AddBtn.disabled = true;
+    });
+    const origAll = hCap8.form.querySelectorAll.bind(hCap8.form);
+    hCap8.form.querySelectorAll = sel => (sel.includes("[data-funding-editor] button") ? [cap8AddBtn] : origAll(sel));
+    hCap8.state.allowThrow = true;
+    hCap8.form.listeners.submit({ submitter: hCap8.submit, preventDefault() {} });
+    assert.ok(fundingStateDispatches >= 1);
+    assert.equal(cap8AddBtn.disabled, true);
+  }
+
   await verifyRound11CategoryInvariants();
   await verifyConflictedDraftNeverAutoDeletes();
   const reconciledContinueUrl = await verifyRecurringLostAckReconcileParity();
@@ -2664,6 +2756,7 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
   await verifyRound33ManualRetryAndScopedSurfaceParity();
   await verifyRound34StorageAndSurfaceBoundaries();
   await verifyRound35NativeSubmittedRetryLocks();
+  await verifyRound36DstOffsetSelectAndEightFundingCap();
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;
