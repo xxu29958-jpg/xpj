@@ -104,9 +104,15 @@
     el.classList.toggle("product-button--quiet", !isPrimary);
   }
 
+  function syncResultDetailHref(detailHref) {
+    if (!detailHref || !surfaceRoot) return;
+    applyElementAttr("[data-manual-result-detail]", el => { el.href = detailHref; });
+  }
+
   function applyResultSurface(cfg) {
     const heading = document.querySelector("[data-manual-result-heading]");
     if (!heading) return false;
+    syncResultDetailHref(cfg.detailHref);
     const promoteRetry = Boolean(cfg.promoteRetry && cfg.showRetry);
     heading.textContent = cfg.heading;
     applyElementAttr("[data-manual-result-mark]", el => { el.hidden = !cfg.matched; });
@@ -140,15 +146,13 @@
 
   function presentMatchedFeedback(ack, check, detailHref) {
     if (status) status.hidden = true;
-    if (detailHref) {
-      applyElementAttr("a.product-entry[href*='/web/expenses/']", el => { el.href = detailHref; });
-    }
     applyResultSurface({
       matched: true,
       heading: "这笔记录，已保存",
       notice: "",
       retryHref: "",
       showRetry: false,
+      detailHref: detailHref || "",
       returnHref: resolveMatchedReturnHref(ack, check),
       primaryLabel: "完成并返回",
       topbarLabel: (check && check.returnLabel) ? check.returnLabel : "返回流水",
@@ -253,14 +257,20 @@
     });
   }
 
+  function readVerifiedDetailHref(doc) {
+    if (!doc.querySelector) return "";
+    const node = doc.querySelector("[data-manual-result-detail]") ||
+      (doc.querySelector("[data-manual-result-surface]") ? doc.querySelector("a.product-entry[href*='/web/expenses/']") : null);
+    return node && typeof node.getAttribute === "function" ? (node.getAttribute("href") || "") : "";
+  }
+
   function extractVerifiedOutcome(doc, serializedValues) {
     const verified = readCheckPayload(doc);
     if (!verified || verified.checkedValues !== serializedValues) {
       return {status: "unproven", check: null, detailHref: ""};
     }
     const status = verified.status === "matched" || verified.status === "conflict" ? verified.status : "unproven";
-    const detailNode = doc.querySelector ? doc.querySelector("a.product-entry[href*='/web/expenses/']") : null;
-    const detailHref = detailNode && typeof detailNode.getAttribute === "function" ? (detailNode.getAttribute("href") || "") : "";
+    const detailHref = status === "matched" ? readVerifiedDetailHref(doc) : "";
     return {status, check: status === "matched" ? verified : null, detailHref};
   }
 

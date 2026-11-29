@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 from fastapi import Request
@@ -160,6 +161,26 @@ def manual_continue_error_json(
     )
 
 
+def _reusable_carried_account(funding_parts: list[Any] | None, live_accounts: list[Any]) -> str:
+    if not funding_parts or len(funding_parts) != 1:
+        return ""
+    pub_id = getattr(funding_parts[0], "account_public_id", "") or ""
+    for acc in live_accounts:
+        if acc.get("public_id") == pub_id and not acc.get("archived") and acc.get("credit_kind") != "one_off":
+            return str(pub_id)
+    return ""
+
+
+def carried_funding_account_id(request: Request, funding_accounts: list[Any]) -> str:
+    raw_account = (request.query_params.get("carried_account") or "").strip()
+    if not raw_account:
+        return ""
+    for acc in funding_accounts:
+        if acc.get("public_id") == raw_account and not acc.get("archived") and acc.get("credit_kind") != "one_off":
+            return str(raw_account)
+    return ""
+
+
 def _native_continue_redirect_candidates(
     *,
     return_fields: dict[str, str],
@@ -168,24 +189,27 @@ def _native_continue_redirect_candidates(
     merchant: str,
     category: str,
     category_choice: str | None,
+    carried_account: str = "",
 ) -> list[dict[str, str]]:
     code = normalize_currency_code(currency_code)
     clean_merchant = (merchant or "").strip()[:255]
     clean_cat = (category or "").strip()[:64] if category_choice != "one_off" else ""
-    full = {**return_fields, "carried_currency": code}
+    acct_field = {"carried_account": carried_account} if carried_account else {}
+    full = {**return_fields, "carried_currency": code, **acct_field}
     if clean_merchant:
         full["carried_merchant"] = clean_merchant
     if clean_cat:
         full["carried_category"] = clean_cat
-    by_ref = {**return_fields, "carried_currency": code, "carried_from_ref": clean_ref}
+    by_ref = {**return_fields, "carried_currency": code, "carried_from_ref": clean_ref, **acct_field}
     if clean_cat:
         by_ref["carried_category"] = clean_cat
-    by_ref_no_cat = {**return_fields, "carried_currency": code, "carried_from_ref": clean_ref}
+    by_ref_no_cat = {**return_fields, "carried_currency": code, "carried_from_ref": clean_ref, **acct_field}
     min_origin = {"return_to": return_fields["return_to"]} if return_fields.get("return_to") else {}
     min_by_ref = {
         **min_origin,
         "carried_currency": code,
         "carried_from_ref": clean_ref,
+        **acct_field,
         **({"carried_category": clean_cat} if clean_cat else {}),
     }
     return [full, by_ref, by_ref_no_cat, min_by_ref, min_origin]
@@ -204,6 +228,7 @@ def manual_continue_success_response(
     category: str,
     category_choice: str | None,
     return_fields: dict[str, str],
+    funding_parts: list[Any] | None = None,
 ) -> Response:
     clean_ref = client_ref.strip()
     receipt = read_manual_creation_receipt(
@@ -221,6 +246,8 @@ def manual_continue_success_response(
         created.original_amount_minor, created.original_currency_code
     )
     saved_summary = f"{summary_amount} · {(created.merchant or '').strip() or '未填写商家'}"
+    live_accounts = funding_options(db, auth)
+    carried_account = _reusable_carried_account(funding_parts, live_accounts)
     next_redirect = bounded_web_redirect(
         "/web/expenses/new",
         selected_id,
@@ -232,6 +259,7 @@ def manual_continue_success_response(
             merchant=merchant,
             category=category,
             category_choice=category_choice,
+            carried_account=carried_account,
         ),
     )
     if _requests_inline_json(request):
@@ -260,7 +288,7 @@ def manual_continue_success_response(
                 "spent_at": fresh_time["wall_time"],
                 "user_local_date": fresh_time["user_local_date"],
                 "time_form": fresh_time,
-                "funding_accounts": funding_options(db, auth),
+                "funding_accounts": live_accounts,
                 "recent_merchants": list_recent_merchants(db, selected_id),
                 "saved_summary": saved_summary,
                 "detail_href": detail_href,
@@ -332,10 +360,13 @@ def initial_manual_form_values(
     selected_id: str,
     auth: AuthContext,
     return_context: ExpenseReturnContext,
+    funding_accounts: list[Any] | None = None,
 ) -> dict[str, str]:
     carried = carried_manual_query_values(request, db, selected_id=selected_id, auth=auth)
     if carried:
         return carried
+    if funding_accounts is not None and carried_funding_account_id(request, funding_accounts):
+        return {}
     return recurring_commitment_values(db, selected_id, return_context)
 
 

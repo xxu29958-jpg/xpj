@@ -2124,9 +2124,10 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
       return_month: "2026-08", return_payment_expense_id: "41",
     }, "", "continue");
     const expectedSecondSerialized = JSON.stringify(hRec.window.TicketboxManualDrafts.read(refSecond).values);
+    const liveCheckAccounts = [{ public_id: "acc_cny", name: "招行卡", currency_code: "CNY", row_version: 9, archived: false, credit_kind: "" }];
     hRec.window.fetch = async () => ({
       ok: true,
-      text: async () => `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refSecond, scope: hRec.scope, originalTarget: { expenseId: 42, rowVersion: 1 } })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: expectedSecondSerialized })}'><strong class="money-value">12.00 CNY</strong></div>`,
+      text: async () => `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refSecond, scope: hRec.scope, originalTarget: { expenseId: 42, rowVersion: 1 } })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: expectedSecondSerialized, fundingAccounts: liveCheckAccounts })}'><strong class="money-value">12.00 CNY</strong></div>`,
     });
     hRec.window.location.href = `https://ticketbox.test/web/expenses/new?ledger_id=ldg&return_to=recurring_occurrence&return_recurring_public_id=${seriesUuid}&return_month=2026-08&return_payment_expense_id=41#manual-${refSecond}`;
     hRec.window.location.hash = "#manual-" + refSecond;
@@ -2155,16 +2156,24 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     const carriedParts = JSON.parse(hRec.elements.funding_json.value);
     assert.equal(carriedParts.length, 1);
     assert.equal(carriedParts[0].account_public_id, "acc_cny");
-    assert.equal(carriedParts[0].account_row_version, 7);
+    assert.equal(carriedParts[0].account_row_version, 9);
     assert.equal(carriedParts[0].expense_amount, "");
     assert.equal(carriedParts[0].account_amount, "");
     assert.equal(hRec.elements.return_payment_expense_id.value, "42");
     assert.ok(topAnchor.href.includes("payment_id=42") && !topAnchor.href.includes("payment_id=41"));
     assert.ok(replacedUrl.includes("return_payment_expense_id=42") && replacedUrl.includes("carried_currency=CNY"));
+    assert.ok(replacedUrl.includes("carried_account=acc_cny"));
 
-    // R31-B2: Normal single-submit ("记下这笔支出", afterSave === "") lost reply restores nativeValues without carrying merchant/category:
+    // R31-B2 + R32-A2: Normal single-submit ("记下这笔支出", afterSave === "") lost reply restores nativeValues,
+    // strips carried_* params, and updates recurring return_payment_expense_id in replacedUrl:
     const refSingle = "d".repeat(32);
     const hSingle = makeManualHarness({ skipAutoMount: true });
+    hSingle.elements.ledger_id = { name: "ledger_id", value: "ldg", tagName: "INPUT" };
+    hSingle.elements.return_to = { name: "return_to", value: "recurring_occurrence", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hSingle.elements.return_recurring_public_id = { name: "return_recurring_public_id", value: seriesUuid, tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hSingle.elements.return_month = { name: "return_month", value: "2026-08", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hSingle.elements.return_payment_expense_id = { name: "return_payment_expense_id", value: "41", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    hSingle.elements.funding_json = { name: "funding_json", value: "[]", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
     let singleReplacedUrl = "";
     hSingle.window.history = { replaceState: (_s, _t, u) => { singleReplacedUrl = String(u); } };
     hSingle.elements.merchant.value = "";
@@ -2172,13 +2181,15 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     hSingle.window.TicketboxManualDrafts.save(hSingle.scope, refSingle, "submitted", {
       amount_major: "26.00", currency_code: "CNY", home_currency_code: "CNY",
       merchant: "全家便利店", category: "餐饮", spent_at: "2026-08-16T12:00", note: "",
+      return_to: "recurring_occurrence", return_recurring_public_id: seriesUuid,
+      return_month: "2026-08", return_payment_expense_id: "41",
     });
     const singleSerialized = JSON.stringify(hSingle.window.TicketboxManualDrafts.read(refSingle).values);
     hSingle.window.fetch = async () => ({
       ok: true,
       text: async () => `<div data-manual-draft-ack='${JSON.stringify({ clientRef: refSingle, scope: hSingle.scope, originalTarget: { expenseId: 50, rowVersion: 1 } })}' data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: singleSerialized })}'><strong class="money-value">26.00 CNY</strong></div>`,
     });
-    hSingle.window.location.href = "https://ticketbox.test/web/expenses/new?ledger_id=ldg#manual-" + refSingle;
+    hSingle.window.location.href = `https://ticketbox.test/web/expenses/new?ledger_id=ldg&return_to=recurring_occurrence&return_recurring_public_id=${seriesUuid}&return_month=2026-08&return_payment_expense_id=41&carried_merchant=%E6%97%A7%E5%BA%97&carried_account=acc_cny#manual-${refSingle}`;
     hSingle.window.location.hash = "#manual-" + refSingle;
     vm.runInNewContext(manualSrc, {
       window: hSingle.window,
@@ -2196,12 +2207,103 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(hSingle.window.TicketboxManualDrafts.read(refSingle), null);
     assert.equal(hSingle.elements.merchant.value, "");
     assert.equal(hSingle.elements.category.value, "其他");
-    assert.ok(!singleReplacedUrl.includes("carried_merchant=") && !singleReplacedUrl.includes("carried_currency="));
+    assert.equal(hSingle.elements.funding_json.value, "[]");
+    assert.equal(hSingle.elements.return_payment_expense_id.value, "50");
+    assert.ok(singleReplacedUrl.includes("return_payment_expense_id=50") && !singleReplacedUrl.includes("return_payment_expense_id=41"));
+    assert.ok(!singleReplacedUrl.includes("carried_"));
+    return replacedUrl;
+  }
+
+  async function verifyRound32FactSurfaceAndReopenParity(reconciledContinueUrl) {
+    // R32-A3: Reopening reconciledContinueUrl BEFORE typing hydrates carried_account with live row_version & blank amounts:
+    const hReopen = makeManualHarness({ skipAutoMount: true });
+    hReopen.elements.currency_code.value = "CNY";
+    hReopen.elements.amount_major.value = "";
+    hReopen.elements.funding_json = { name: "funding_json", value: "[]", tagName: "INPUT", disabled: false, readOnly: false, addEventListener() {} };
+    const reopenEditor = {
+      dataset: {
+        accounts: JSON.stringify([{ public_id: "acc_cny", name: "招行卡", currency_code: "CNY", row_version: 9, archived: false, credit_kind: "" }]),
+      },
+    };
+    const origReopenQ = hReopen.form.querySelector.bind(hReopen.form);
+    hReopen.form.querySelector = sel => (sel === "[data-funding-editor]" ? reopenEditor : origReopenQ(sel));
+    hReopen.window.location.href = "https://ticketbox.test" + reconciledContinueUrl;
+    hReopen.window.location.hash = "";
+    vm.runInNewContext(manualSrc, {
+      window: hReopen.window,
+      document: {
+        querySelector: sel => (sel.includes("scope") ? hReopen.form : hReopen.shelf),
+        createElement: () => ({ textContent: "", dataset: {}, append() {}, setAttribute() {}, closest: () => null }),
+      },
+      URL,
+      CustomEvent: class { constructor(t) { this.type = t; } },
+    });
+    await flush();
+    const reopenedFunding = JSON.parse(hReopen.elements.funding_json.value);
+    assert.equal(reopenedFunding.length, 1);
+    assert.equal(reopenedFunding[0].account_public_id, "acc_cny");
+    assert.equal(reopenedFunding[0].account_row_version, 9);
+    assert.equal(reopenedFunding[0].expense_amount, "");
+    assert.equal(reopenedFunding[0].account_amount, "");
+
+    // R32-A1: manual-draft-ack.js running on expense_fact.html (/web/expenses/42/edit) NEVER rewrites "付款来源" link:
+    const refFact = "e".repeat(32);
+    const hFact = makeManualHarness({ skipAutoMount: true });
+    hFact.window.TicketboxManualDrafts.save(hFact.scope, refFact, "submitted", {
+      amount_major: "42.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "详情页书店", category: "购物", spent_at: "2026-08-16T15:00", note: "",
+    });
+    const factSerialized = JSON.stringify(hFact.window.TicketboxManualDrafts.read(refFact).values);
+    const fundingEntry = { href: "/web/expenses/42/funding?ledger_id=ldg" };
+    const factAckAttr = JSON.stringify({ clientRef: refFact, scope: hFact.scope, originalTarget: { expenseId: 42, rowVersion: 1 } });
+    const factCheckAttr = JSON.stringify({ status: "unproven", verifyHref: "https://ticketbox.test/web/expenses/new/result?ledger_id=ldg", checkedValues: "" });
+    const factAckNode = {
+      getAttribute: k => (k === "data-manual-draft-ack" ? factAckAttr : null),
+      querySelector: () => null,
+    };
+    const factCheckNode = { getAttribute: k => (k === "data-manual-receipt-check" ? factCheckAttr : null) };
+    const matchedPostHtml = `<section data-manual-result-surface><span data-manual-receipt-check='${JSON.stringify({ status: "matched", checkedValues: factSerialized, returnHref: "/web/confirmed?ledger_id=ldg" })}'></span><a class="product-entry" data-manual-result-detail href="/web/expenses/42/edit?ledger_id=ldg">查看当前账单</a></section>`;
+    vm.runInNewContext(ackSrc, {
+      window: {
+        ...hFact.window,
+        DOMParser: class {
+          parseFromString() {
+            return {
+              querySelector: sel => {
+                if (sel === "[data-manual-receipt-check]") {
+                  return { getAttribute: () => JSON.stringify({ status: "matched", checkedValues: factSerialized, returnHref: "/web/confirmed?ledger_id=ldg" }) };
+                }
+                if (sel === "[data-manual-result-detail]") {
+                  return { getAttribute: () => "/web/expenses/42/edit?ledger_id=ldg" };
+                }
+                return null;
+              },
+            };
+          }
+        },
+        fetch: async () => ({ ok: true, status: 200, text: async () => matchedPostHtml }),
+        TicketboxManualOriginal: { handoff: async () => "" },
+        TicketboxDraftFiles: { remove: async () => {} },
+      },
+      document: {
+        querySelector: sel => {
+          if (sel === "[data-manual-draft-ack]") return factAckNode;
+          if (sel === "[data-manual-receipt-check]") return factCheckNode;
+          if (sel === "a.product-entry[href*='/web/expenses/']") return fundingEntry;
+          return null;
+        },
+      },
+      URL,
+    });
+    await flush();
+    assert.equal(hFact.window.TicketboxManualDrafts.read(refFact), null);
+    assert.equal(fundingEntry.href, "/web/expenses/42/funding?ledger_id=ldg");
   }
 
   await verifyRound11CategoryInvariants();
   await verifyConflictedDraftNeverAutoDeletes();
-  await verifyRecurringLostAckReconcileParity();
+  const reconciledContinueUrl = await verifyRecurringLostAckReconcileParity();
+  await verifyRound32FactSurfaceAndReopenParity(reconciledContinueUrl);
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;

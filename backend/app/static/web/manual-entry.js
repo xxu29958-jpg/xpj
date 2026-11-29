@@ -83,6 +83,30 @@
       .map(control => [control.name, control.value]));
   }
 
+  function readCarriedAccountParam(fundingEditor) {
+    const attrVal = fundingEditor.dataset ? fundingEditor.dataset.carriedAccount : "";
+    if (attrVal) return attrVal;
+    return new URL(window.location.href).searchParams.get("carried_account") || "";
+  }
+
+  function hydrateInitialCarriedFunding() {
+    if (nativeResult || fragmentRef()) return;
+    const fundingInput = form.elements.namedItem("funding_json");
+    const fundingEditor = form.querySelector("[data-funding-editor]");
+    const currencyEl = form.elements.namedItem("currency_code");
+    if (!fundingInput || !fundingEditor || !currencyEl) return;
+    if (fundingInput.value && fundingInput.value !== "[]") return;
+    try {
+      const carriedId = readCarriedAccountParam(fundingEditor);
+      const nextCurrency = currencyEl.value;
+      if (!carriedId || !nextCurrency) return;
+      const rawAccounts = fundingEditor.dataset ? fundingEditor.dataset.accounts : "";
+      const accounts = JSON.parse(rawAccounts || "[]");
+      fundingInput.value = carriedFundingJson(JSON.stringify([{account_public_id: carriedId}]), accounts, nextCurrency);
+    } catch (_) { /* Keep native empty funding_json if attributes or URL are malformed. */ }
+  }
+
+  hydrateInitialCarriedFunding();
   const nativeValues = values();
 
   function syncCategoryButtons(categoryValue) {
@@ -406,12 +430,23 @@
     return out.href.length <= MAX_VERIFY_GET_URL_LENGTH ? (out.pathname + out.search) : "";
   }
 
+  function extractSingleCarriedAccountId(fundingRaw) {
+    try {
+      const parsed = JSON.parse(fundingRaw || "[]");
+      return Array.isArray(parsed) && parsed.length === 1 ? String(parsed[0]?.account_public_id || "") : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
   function buildReconciledContinueHref(record, nextValues) {
     const base = new URL(draftHref({clientRef: record.clientRef, values: nextValues}).split("#")[0], window.location.href);
     const code = String(nextValues.currency_code || "").trim();
     if (code) base.searchParams.set("carried_currency", code);
     const cat = String(nextValues.category || "").trim();
     if (cat && cat !== "其他") base.searchParams.set("carried_category", cat);
+    const acct = extractSingleCarriedAccountId(nextValues.funding_json);
+    if (acct) base.searchParams.set("carried_account", acct);
     const merch = String(nextValues.merchant || "").trim();
     if (merch) {
       const withMerch = new URL(base.href);
@@ -422,17 +457,43 @@
     return base.href.length <= MAX_VERIFY_GET_URL_LENGTH ? (base.pathname + base.search) : "/web/expenses/new";
   }
 
+  function buildReconciledSingleSaveHref(nextValues) {
+    const baseUrl = new URL(window.location.href);
+    baseUrl.hash = "";
+    ["carried_currency", "carried_merchant", "carried_category", "carried_from_ref", "carried_account"]
+      .forEach(k => baseUrl.searchParams.delete(k));
+    if (isValidRecurringOrigin(nextValues)) {
+      baseUrl.searchParams.set("return_to", "recurring_occurrence");
+      baseUrl.searchParams.set("return_recurring_public_id", nextValues.return_recurring_public_id);
+      baseUrl.searchParams.set("return_month", nextValues.return_month);
+      if (nextValues.return_payment_expense_id) {
+        baseUrl.searchParams.set("return_payment_expense_id", nextValues.return_payment_expense_id);
+      }
+    }
+    return baseUrl.href.length <= MAX_VERIFY_GET_URL_LENGTH ? (baseUrl.pathname + baseUrl.search) : "/web/expenses/new";
+  }
+
   function buildReconciledNextDraft(record, check, expenseId) {
     const wantsContinue = record.afterSave === "continue";
     const nextValues = wantsContinue
       ? buildContinuedDraftValues(record.values, reconciledContinuePayload(check))
-      : {...nativeValues, amount_major: "", note: "", original_file: "", category_choice: "", category_manual: ""};
+      : {
+        ...nativeValues,
+        amount_major: "",
+        note: "",
+        original_file: "",
+        category_choice: "",
+        category_manual: "",
+        funding_json: "[]",
+      };
     const returnHref = check.returnHref || buildReconciledRecurringReturnHref(record.values, expenseId);
     syncContinueOrigin(
       {return_href: returnHref, return_payment_expense_id: isValidRecurringOrigin(record.values) ? expenseId : ""},
       nextValues,
     );
-    const nextUrl = wantsContinue ? buildReconciledContinueHref(record, nextValues) : undefined;
+    const nextUrl = wantsContinue
+      ? buildReconciledContinueHref(record, nextValues)
+      : buildReconciledSingleSaveHref(nextValues);
     return {nextValues, nextUrl};
   }
 

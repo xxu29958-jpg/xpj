@@ -46,6 +46,7 @@ from app.routes._web_manual_continue import (
     MAX_WEB_GET_URL_LEN,
     bounded_href,
     bounded_web_redirect,
+    carried_funding_account_id,
     initial_manual_form_values,
     manual_continue_error_json,
     manual_continue_success_response,
@@ -422,6 +423,8 @@ def _manual_expense_context(
     ):
         return_fields.setdefault(name, "")
     origin_len = _request_origin_length(request)
+    writer_auth = _session_writer_auth(request, selected_id)
+    live_accounts = funding_options(db, writer_auth)
     context.update(
         {
             "category_options": list_ledger_category_options(
@@ -438,10 +441,11 @@ def _manual_expense_context(
             "form_error": error,
             "form_ledger_id": form_ledger_id,
             "form_device_public_id": form_device_public_id,
-            "manual_draft_scope": manual_draft_scope(db, _session_writer_auth(request, selected_id)),
+            "manual_draft_scope": manual_draft_scope(db, writer_auth),
             "manual_draft_result": draft_result,
             "manual_draft_error_code": error_code,
-            "funding_accounts": funding_options(db, _session_writer_auth(request, selected_id)),
+            "funding_accounts": live_accounts,
+            "carried_funding_account": "" if draft_result else carried_funding_account_id(request, live_accounts),
             "recent_merchants": list_recent_merchants(db, selected_id),
             "max_upload_size_bytes": get_settings().max_upload_size_bytes,
             "manual_review_href": (
@@ -613,6 +617,7 @@ def web_manual_expense_new(
                 selected_id=selected_id,
                 auth=auth,
                 return_context=return_context,
+                funding_accounts=funding_options(db, auth),
             ),
             return_context=return_context,
         ),
@@ -756,6 +761,7 @@ def web_manual_expense_create(
             request, db, auth=auth, selected_id=selected_id, created=created, client_ref=client_ref,
             currency_code=currency_code, merchant=merchant, category=category,
             category_choice=effective_category_choice, return_fields=return_fields,
+            funding_parts=payload.funding,
         )
     min_return = {"return_to": return_fields["return_to"]} if return_fields.get("return_to") else {}
     return bounded_web_redirect(

@@ -104,7 +104,7 @@
       </details>
       <details class="manual-expense-options product-options" open>
         <summary>付款来源 <span>可选，支持分开付款</span></summary>
-        <div data-funding-editor data-accounts="{{ funding_accounts|tojson|forceescape }}">
+        <div data-funding-editor data-accounts="{{ funding_accounts|tojson|forceescape }}"{% if carried_funding_account %} data-carried-account="{{ carried_funding_account }}"{% endif %}>
           <input type="hidden" name="funding_json" value="{{ values.funding_json or '[]' }}">
           <div data-funding-rows></div><button class="product-button product-button--quiet" type="button" data-funding-add>选择付款账户</button>
           <p class="hint">现金、余额或银行卡会扣款；信用账户会增加欠款。未选择时只记消费，付款来源待补。</p>

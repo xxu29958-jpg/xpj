@@ -1509,6 +1509,205 @@ def _poll_edge_value(cdp, page, expr: str) -> str:
     raise AssertionError(f"Timed out: {expr}")
 
 
+def _edge_recurring_continue_steps(
+    cdp, page, nav_frame_id: str, port: int, ledger_id: str, series_id: str, fund_pub: str
+) -> dict[str, object]:
+    # 1) R30-E1 + R32-A3 (inline continue): select fund_pub on Bill 1 -> inline JSON continue -> Page.reload BEFORE typing!
+    init_snap = _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'if (f?.dataset.manualDraftState !== "editing") return ""; '
+        'return [f.elements.merchant.value, f.elements.amount_major.value, f.elements.currency_code.value].join("|"); })()',
+    )
+    cdp._evaluate_script(
+        page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const set = (n, v) => {{ f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {{bubbles: true}})); }}; '
+        f'set("merchant", "实际门店"); set("currency_code", "CNY"); set("amount_major", "12.00"); set("category", "通勤"); '
+        f'document.querySelector("[data-funding-add]").click(); '
+        f'const sel = document.querySelector("[data-funding-rows] select"); sel.value = {json.dumps(fund_pub)}; '
+        f'sel.dispatchEvent(new Event("change", {{bubbles: true}})); '
+        f'f.querySelector("button[data-manual-next-entry]").click(); return "sent_1"; }})()',
+    )
+    p1 = _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const b = document.querySelector("[data-manual-saved-banner]"); '
+        'const pid = f?.elements.return_payment_expense_id?.value || ""; '
+        'if (f?.dataset.manualDraftState !== "editing" || !b || b.hidden || !pid) return ""; '
+        'window.__preRecurringReload = 1; return pid; })()',
+    )
+    page.request("Page.reload", {"ignoreCache": True})
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+    after_reload_1 = json.loads(_poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const a = document.querySelector("[data-task-return-label]")?.closest("a"); '
+        'if (window.__preRecurringReload !== undefined || f?.dataset.manualDraftState !== "editing") return ""; '
+        'const parts = JSON.parse(f.elements.funding_json.value || "[]"); '
+        'return JSON.stringify({ merchant: f.elements.merchant.value, currency: f.elements.currency_code.value, '
+        'category: f.elements.category.value, amount: f.elements.amount_major.value, '
+        'carriedAcct: parts[0]?.account_public_id || "", carriedRowVer: parts[0]?.account_row_version || 0, '
+        'carriedExpAmt: parts[0]?.expense_amount ?? "missing", carriedAcctAmt: parts[0]?.account_amount ?? "missing", '
+        'paymentInput: f.elements.return_payment_expense_id?.value || "", returnHref: a?.getAttribute("href") || "" }); })()',
+    ))
+
+    # 2) R30-A1 + R31-B1 + R32-A3: WITHOUT re-selecting fund_pub, submit Bill 2 with lost reply -> reconcile -> Page.reload BEFORE typing Bill 3!
+    ref2 = _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
+        'set("merchant", "第二笔门店"); set("amount_major", "35.00"); set("category", "办公"); '
+        'const ref = f.elements.client_ref.value; const orig = window.fetch.bind(window); '
+        'window.fetch = async (u, init) => { const r = await orig(u, init); '
+        'if (String(u).endsWith("/web/expenses/new") && init?.method === "POST") { await r.text(); window.__lost2 = true; throw new TypeError("lost_reply_2"); } '
+        'return r; }; '
+        'f.querySelector("button[data-manual-next-entry]").click(); return ref; })()',
+    )
+    _poll_edge_value(cdp, page, 'window.__lost2 && document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "submitted" ? "lost_ok" : ""')
+    bounce = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/web/confirmed?ledger_id={ledger_id}"})
+    cdp._wait_for_document(page, bounce, f"http://127.0.0.1:{port}/web/confirmed")
+    reopen_url = (
+        f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
+        f"&return_to=recurring_occurrence&return_recurring_public_id={series_id}"
+        f"&return_month=2026-08&return_payment_expense_id={p1}#manual-{ref2}"
+    )
+    nav2 = page.request("Page.navigate", {"url": reopen_url})
+    cdp._wait_for_document(page, nav2, f"http://127.0.0.1:{port}/web/expenses/new")
+    after_reconcile_2 = json.loads(_poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const b = document.querySelector("[data-manual-saved-banner]"); '
+        f'const a = document.querySelector("[data-task-return-label]")?.closest("a"); '
+        f'if (!f || f.dataset.manualDraftState !== "editing" || !b || b.hidden || window.TicketboxManualDrafts.read({json.dumps(ref2)}) !== null) return ""; '
+        f'window.__preReconcileReload = 1; '
+        f'const parts = JSON.parse(f.elements.funding_json.value || "[]"); '
+        f'return JSON.stringify({{ merchant: f.elements.merchant.value, currency: f.elements.currency_code.value, '
+        f'category: f.elements.category.value, amount: f.elements.amount_major.value, '
+        f'carriedAcct: parts[0]?.account_public_id || "", carriedRowVer: parts[0]?.account_row_version || 0, '
+        f'carriedExpAmt: parts[0]?.expense_amount ?? "missing", carriedAcctAmt: parts[0]?.account_amount ?? "missing", '
+        f'paymentInput: f.elements.return_payment_expense_id?.value || "", returnHref: a?.getAttribute("href") || "" }}); }})()',
+    ))
+    page.request("Page.reload", {"ignoreCache": True})
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+    after_reload_2 = json.loads(_poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const a = document.querySelector("[data-task-return-label]")?.closest("a"); '
+        'if (window.__preReconcileReload !== undefined || f?.dataset.manualDraftState !== "editing") return ""; '
+        'const parts = JSON.parse(f.elements.funding_json.value || "[]"); '
+        'return JSON.stringify({ merchant: f.elements.merchant.value, currency: f.elements.currency_code.value, '
+        'category: f.elements.category.value, amount: f.elements.amount_major.value, '
+        'carriedAcct: parts[0]?.account_public_id || "", carriedRowVer: parts[0]?.account_row_version || 0, '
+        'carriedExpAmt: parts[0]?.expense_amount ?? "missing", carriedAcctAmt: parts[0]?.account_amount ?? "missing", '
+        'paymentInput: f.elements.return_payment_expense_id?.value || "", returnHref: a?.getAttribute("href") || "" }); })()',
+    ))
+    return {
+        "initSnap": init_snap, "p1": p1, "afterReload1": after_reload_1,
+        "afterReconcile2": after_reconcile_2, "afterReload2": after_reload_2,
+    }
+
+
+def _edge_recurring_result_and_single_save_steps(
+    cdp, page, nav_frame_id: str, port: int, ledger_id: str, series_id: str, p2_id_hint: str
+) -> dict[str, object]:
+    # 3) R31-A1 + R32-E1: WITHOUT touching funding picker, submit Bill 3 (long note) -> result POST -> return to occurrence!
+    _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
+        'set("merchant", "第三笔长备注店"); set("amount_major", "48.00"); set("note", "长备注核对".repeat(1600)); '
+        'const orig = window.fetch.bind(window); '
+        'window.fetch = async (u, init) => { const r = await orig(u, init); '
+        'if (String(u).endsWith("/web/expenses/new") && init?.method === "POST") { await r.text(); window.__lost3 = true; throw new TypeError("lost_reply_3"); } '
+        'return r; }; '
+        'f.querySelector("button[data-manual-next-entry]").click(); return "sent_3"; })()',
+    )
+    _poll_edge_value(cdp, page, 'window.__lost3 && document.querySelector("[data-manual-result]") && !document.querySelector("[data-manual-result]").hidden ? "result_ready" : ""')
+    cdp._evaluate_script(page, 'document.querySelector("[data-manual-result]").click(); "clicked_result"')
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new/result", timeout=10.0)
+    result_3 = json.loads(_poll_edge_value(
+        cdp, page,
+        '(() => { const s = document.querySelector("[data-manual-result-surface]"); '
+        'const h1 = document.querySelector("[data-manual-result-heading]")?.textContent || ""; '
+        'if (!s || s.dataset.manualAckState !== "settled" || h1 !== "这笔记录，已保存") return ""; '
+        'return JSON.stringify({ primaryHref: document.querySelector("[data-manual-result-primary-action]")?.getAttribute("href") || "", '
+        'topbarHref: document.querySelector(".product-topbar a.product-button")?.getAttribute("href") || "", '
+        'detailHref: document.querySelector("[data-manual-result-detail]")?.getAttribute("href") || "" }); })()',
+    ))
+    cdp._evaluate_script(page, 'document.querySelector("[data-manual-result-primary-action]").click(); "clicked_primary_return"')
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/recurring/{series_id}/occurrence", timeout=10.0)
+    occurrence_snap = _poll_edge_value(
+        cdp, page,
+        'document.readyState === "complete" ? (location.search + "|" + String(document.body.textContent.includes("第三笔长备注店"))) : ""',
+    )
+
+    # 4) R32-A2 + R32-A1: Normal single-save ("记下这笔支出") lost-ACK reconcile -> Page.reload keeps p4,
+    # then normal single-save lands on /web/expenses/<p5>/edit -> click "付款来源" opens /web/expenses/<p5>/funding!
+    single_open = (
+        f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
+        f"&return_to=recurring_occurrence&return_recurring_public_id={series_id}"
+        f"&return_month=2026-08&return_payment_expense_id={p2_id_hint}"
+    )
+    nav4 = page.request("Page.navigate", {"url": single_open})
+    cdp._wait_for_document(page, nav4, f"http://127.0.0.1:{port}/web/expenses/new")
+    ref4 = _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'if (f?.dataset.manualDraftState !== "editing") return ""; '
+        'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
+        'set("merchant", "第四笔普通丢包店"); set("currency_code", "CNY"); set("amount_major", "15.00"); '
+        'const ref = f.elements.client_ref.value; '
+        'f.addEventListener("submit", async ev => { ev.preventDefault(); '
+        'await fetch(f.action, { method: "POST", body: new FormData(f), redirect: "manual" }); window.__lost4 = true; }, { once: true }); '
+        'f.requestSubmit(); return ref; })()',
+    )
+    _poll_edge_value(cdp, page, 'window.__lost4 ? "lost4_ok" : ""')
+    bounce4 = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/web/confirmed?ledger_id={ledger_id}"})
+    cdp._wait_for_document(page, bounce4, f"http://127.0.0.1:{port}/web/confirmed")
+    nav4_re = page.request("Page.navigate", {"url": f"{single_open}#manual-{ref4}"})
+    cdp._wait_for_document(page, nav4_re, f"http://127.0.0.1:{port}/web/expenses/new")
+    _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const b = document.querySelector("[data-manual-saved-banner]"); '
+        f'if (!f || f.dataset.manualDraftState !== "editing" || !b || b.hidden || window.TicketboxManualDrafts.read({json.dumps(ref4)}) !== null) return ""; '
+        f'window.__preSingleReload = 1; return "reconciled4"; }})()',
+    )
+    page.request("Page.reload", {"ignoreCache": True})
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+    after_reload_4 = json.loads(_poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const a = document.querySelector("[data-task-return-label]")?.closest("a"); '
+        'if (window.__preSingleReload !== undefined || f?.dataset.manualDraftState !== "editing") return ""; '
+        'return JSON.stringify({ merchant: f.elements.merchant.value, currency: f.elements.currency_code.value, '
+        'funding: f.elements.funding_json.value, paymentInput: f.elements.return_payment_expense_id?.value || "", '
+        'returnHref: a?.getAttribute("href") || "", search: location.search }); })()',
+    ))
+
+    # Normal single-save redirect to /web/expenses/<p5>/edit -> wait for draft ack -> click "付款来源":
+    ref5 = _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
+        'set("merchant", "第五笔详情页店"); set("currency_code", "CNY"); set("amount_major", "19.00"); set("note", "长备注详情".repeat(1200)); '
+        'const ref = f.elements.client_ref.value; f.requestSubmit(); return ref; })()',
+    )
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    _poll_edge_value(
+        cdp, page,
+        f'document.readyState === "complete" && window.TicketboxManualDrafts && window.TicketboxManualDrafts.read({json.dumps(ref5)}) === null ? "acked5" : ""',
+    )
+    cdp._evaluate_script(page, 'document.querySelector("a.product-entry").click(); "clicked_funding"')
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    funding_landed_path = _poll_edge_value(cdp, page, 'location.pathname.endsWith("/funding") ? location.pathname : ""')
+    return {
+        "result3": result_3, "occurrenceSnap": occurrence_snap,
+        "afterReload4": after_reload_4, "fundingLandedPath": funding_landed_path,
+    }
+
+
 def _run_edge_recurring_reload_and_reconcile_probe(
     edge: str, cdp, profile: Path, port: int, ledger_id: str, series_id: str, fund_pub: str
 ) -> dict[str, object]:
@@ -1531,118 +1730,12 @@ def _run_edge_recurring_reload_and_reconcile_probe(
         page.request("Page.setLifecycleEventsEnabled", {"enabled": True})
         nav = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/__test_j3_recurring_edge_session"})
         cdp._wait_for_document(page, nav, f"http://127.0.0.1:{port}/web/expenses/new")
-
-        # 1) R30-E1: Initial planned prefill -> inline JSON continue -> immediate Page.reload BEFORE typing in 2nd bill!
-        init_snap = _poll_edge_value(
-            cdp, page,
-            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
-            'if (f?.dataset.manualDraftState !== "editing") return ""; '
-            'return [f.elements.merchant.value, f.elements.amount_major.value, f.elements.currency_code.value].join("|"); })()',
+        frame_id = str(nav["frameId"])
+        part_a = _edge_recurring_continue_steps(cdp, page, frame_id, port, ledger_id, series_id, fund_pub)
+        part_b = _edge_recurring_result_and_single_save_steps(
+            cdp, page, frame_id, port, ledger_id, series_id, str(part_a["afterReload2"]["paymentInput"])
         )
-        cdp._evaluate_script(
-            page,
-            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
-            'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
-            'set("merchant", "实际门店"); set("currency_code", "CNY"); set("amount_major", "12.00"); set("category", "通勤"); '
-            'f.querySelector("button[data-manual-next-entry]").click(); return "sent_1"; })()',
-        )
-        p1 = _poll_edge_value(
-            cdp, page,
-            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
-            'const b = document.querySelector("[data-manual-saved-banner]"); '
-            'const pid = f?.elements.return_payment_expense_id?.value || ""; '
-            'if (f?.dataset.manualDraftState !== "editing" || !b || b.hidden || !pid) return ""; '
-            'window.__preRecurringReload = 1; return pid; })()',
-        )
-        page.request("Page.reload", {"ignoreCache": True})
-        assert page.wait_for_document(str(nav["frameId"]), f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
-        after_reload_1 = json.loads(_poll_edge_value(
-            cdp, page,
-            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
-            'const a = document.querySelector("[data-task-return-label]")?.closest("a"); '
-            'if (window.__preRecurringReload !== undefined || f?.dataset.manualDraftState !== "editing") return ""; '
-            'return JSON.stringify({ merchant: f.elements.merchant.value, currency: f.elements.currency_code.value, '
-            'category: f.elements.category.value, amount: f.elements.amount_major.value, '
-            'paymentInput: f.elements.return_payment_expense_id?.value || "", returnHref: a?.getAttribute("href") || "" }); })()',
-        ))
-
-        # 2) R30-A1 + R30-B1 + R31-B1: Submit 2nd bill WITH live CNY funding account ("第二笔门店 / 35.00 CNY / 办公")
-        # and lost reply -> reopen #manual-<ref2> with stale return_payment_expense_id=p1 -> carries live CNY funding + p2!
-        ref2 = _poll_edge_value(
-            cdp, page,
-            f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
-            f'const set = (n, v) => {{ f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {{bubbles: true}})); }}; '
-            f'set("merchant", "第二笔门店"); set("amount_major", "35.00"); set("category", "办公"); '
-            f'document.querySelector("[data-funding-add]").click(); '
-            f'const sel = document.querySelector("[data-funding-rows] select"); sel.value = {json.dumps(fund_pub)}; '
-            f'sel.dispatchEvent(new Event("change", {{bubbles: true}})); '
-            f'const ref = f.elements.client_ref.value; const orig = window.fetch.bind(window); '
-            f'window.fetch = async (u, init) => {{ const r = await orig(u, init); '
-            f'if (String(u).endsWith("/web/expenses/new") && init?.method === "POST") {{ await r.text(); window.__lost2 = true; throw new TypeError("lost_reply_2"); }} '
-            f'return r; }}; '
-            f'f.querySelector("button[data-manual-next-entry]").click(); return ref; }})()',
-        )
-        _poll_edge_value(cdp, page, 'window.__lost2 && document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "submitted" ? "lost_ok" : ""')
-        bounce = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/web/confirmed?ledger_id={ledger_id}"})
-        cdp._wait_for_document(page, bounce, f"http://127.0.0.1:{port}/web/confirmed")
-        reopen_url = (
-            f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
-            f"&return_to=recurring_occurrence&return_recurring_public_id={series_id}"
-            f"&return_month=2026-08&return_payment_expense_id={p1}#manual-{ref2}"
-        )
-        nav2 = page.request("Page.navigate", {"url": reopen_url})
-        cdp._wait_for_document(page, nav2, f"http://127.0.0.1:{port}/web/expenses/new")
-        after_reconcile_2 = json.loads(_poll_edge_value(
-            cdp, page,
-            f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
-            f'const b = document.querySelector("[data-manual-saved-banner]"); '
-            f'const a = document.querySelector("[data-task-return-label]")?.closest("a"); '
-            f'if (!f || f.dataset.manualDraftState !== "editing" || !b || b.hidden || window.TicketboxManualDrafts.read({json.dumps(ref2)}) !== null) return ""; '
-            f'const parts = JSON.parse(f.elements.funding_json.value || "[]"); '
-            f'return JSON.stringify({{ merchant: f.elements.merchant.value, currency: f.elements.currency_code.value, '
-            f'category: f.elements.category.value, amount: f.elements.amount_major.value, '
-            f'carriedAcct: parts[0]?.account_public_id || "", carriedRowVer: parts[0]?.account_row_version || 0, '
-            f'carriedExpAmt: parts[0]?.expense_amount ?? "missing", carriedAcctAmt: parts[0]?.account_amount ?? "missing", '
-            f'paymentInput: f.elements.return_payment_expense_id?.value || "", returnHref: a?.getAttribute("href") || "" }}); }})()',
-        ))
-
-        # 3) R31-A1: Submit 3rd bill ("第三笔长备注店 / 48.00 CNY", 8,000-char note) with lost reply -> click "查看保存结果"
-        # (short GET omits draft_values -> initial unproven has payment_id=p2 -> async POST matches p3) -> click "完成并返回"!
-        _poll_edge_value(
-            cdp, page,
-            '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
-            'const set = (n, v) => { f.elements[n].value = v; f.elements[n].dispatchEvent(new Event("input", {bubbles: true})); }; '
-            'set("merchant", "第三笔长备注店"); set("amount_major", "48.00"); set("note", "长备注核对".repeat(1600)); '
-            'const orig = window.fetch.bind(window); '
-            'window.fetch = async (u, init) => { const r = await orig(u, init); '
-            'if (String(u).endsWith("/web/expenses/new") && init?.method === "POST") { await r.text(); window.__lost3 = true; throw new TypeError("lost_reply_3"); } '
-            'return r; }; '
-            'f.querySelector("button[data-manual-next-entry]").click(); return "sent_3"; })()',
-        )
-        _poll_edge_value(cdp, page, 'window.__lost3 && document.querySelector("[data-manual-result]") && !document.querySelector("[data-manual-result]").hidden ? "result_ready" : ""')
-        cdp._evaluate_script(page, 'document.querySelector("[data-manual-result]").click(); "clicked_result"')
-        assert page.wait_for_document(str(nav["frameId"]), f"http://127.0.0.1:{port}/web/expenses/new/result", timeout=10.0)
-        result_3 = json.loads(_poll_edge_value(
-            cdp, page,
-            '(() => { const s = document.querySelector("[data-manual-result-surface]"); '
-            'const h1 = document.querySelector("[data-manual-result-heading]")?.textContent || ""; '
-            'if (!s || s.dataset.manualAckState !== "settled" || h1 !== "这笔记录，已保存") return ""; '
-            'return JSON.stringify({ primaryHref: document.querySelector("[data-manual-result-primary-action]")?.getAttribute("href") || "", '
-            'topbarHref: document.querySelector(".product-topbar a.product-button")?.getAttribute("href") || "", '
-            'detailHref: document.querySelector("a.product-entry")?.getAttribute("href") || "" }); })()',
-        ))
-        cdp._evaluate_script(page, 'document.querySelector("[data-manual-result-primary-action]").click(); "clicked_primary_return"')
-        assert page.wait_for_document(
-            str(nav["frameId"]), f"http://127.0.0.1:{port}/web/recurring/{series_id}/occurrence", timeout=10.0
-        )
-        occurrence_snap = _poll_edge_value(
-            cdp, page,
-            'document.readyState === "complete" ? (location.search + "|" + String(document.body.textContent.includes("第三笔长备注店"))) : ""',
-        )
-        return {
-            "initSnap": init_snap, "p1": p1, "afterReload1": after_reload_1,
-            "afterReconcile2": after_reconcile_2, "result3": result_3, "occurrenceSnap": occurrence_snap,
-        }
+        return {**part_a, **part_b}
     finally:
         cdp._stop_edge(proc, page=page, browser_endpoint=browser_ep)
 
@@ -1652,6 +1745,8 @@ def test_j3_real_edge_recurring_continue_reload_and_lost_ack_reconcile(
 ) -> None:
     from uuid import uuid4 as _uuid4
 
+    from app.models import ExpenseFunding
+    from app.services.funds_query import account_balance
     from tests._runtime_protocol import current_protocol_headers
 
     ledger_id = installed_web.shared_ledger_id
@@ -1679,9 +1774,26 @@ def test_j3_real_edge_recurring_continue_reload_and_lost_ack_reconcile(
             )
         )
         db.commit()
+        fund_id = fund.id
         fund_pub = fund.public_id
 
     session_token = _connect_local_session(installed_web, ledger_id=ledger_id, next_url="/web/expenses/new")
+    session_cookie = f"{SESSION_COOKIE_NAME}={session_token}"
+    # Verify <noscript> safety & fail-closed cross-ledger/forged carried_account on GET /web/expenses/new:
+    valid_get = installed_web.browser.get(
+        f"/web/expenses/new?ledger_id={ledger_id}&carried_currency=CNY&carried_account={fund_pub}",
+        headers={"Cookie": session_cookie},
+    )
+    assert valid_get.status_code == 200
+    assert f'data-carried-account="{fund_pub}"' in valid_get.text
+    assert 'name="funding_json" value="[]"' in valid_get.text
+    forged_get = installed_web.browser.get(
+        f"/web/expenses/new?ledger_id={ledger_id}&carried_currency=CNY&carried_account=fa_forged_other_ledger",
+        headers={"Cookie": session_cookie},
+    )
+    assert forged_get.status_code == 200
+    assert "data-carried-account=" not in forged_get.text
+
     api_headers = current_protocol_headers({"Authorization": f"Bearer {session_token}"})
     series_resp = installed_web.browser.post(
         "/api/recurring/items",
@@ -1727,8 +1839,27 @@ def test_j3_real_edge_recurring_continue_reload_and_lost_ack_reconcile(
         rows = db.scalars(select(Expense).where(Expense.tenant_id == ledger_id).order_by(Expense.id.asc())).all()
         assert [(r.merchant, r.amount_cents) for r in rows] == [
             ("实际门店", 1200), ("第二笔门店", 3500), ("第三笔长备注店", 4800),
+            ("第四笔普通丢包店", 1500), ("第五笔详情页店", 1900),
         ]
-        p1_id, p2_id, p3_id = str(rows[0].id), str(rows[1].id), str(rows[2].id)
+        p1_id, p2_id, p3_id, p4_id, p5_id = [str(r.id) for r in rows]
+        # R32-E1: Verify ExpenseFunding + AccountMovement + account_balance prove p1/p2/p3 actually debited fund_id!
+        funding_rows = db.scalars(
+            select(ExpenseFunding).where(ExpenseFunding.tenant_id == ledger_id).order_by(ExpenseFunding.expense_id.asc())
+        ).all()
+        assert [(f.expense_id, f.account_id, f.expense_amount_minor, f.account_amount_minor) for f in funding_rows] == [
+            (rows[0].id, fund_id, 1200, 1200),
+            (rows[1].id, fund_id, 3500, 3500),
+            (rows[2].id, fund_id, 4800, 4800),
+        ]
+        movements = db.scalars(
+            select(AccountMovement).where(AccountMovement.account_id == fund_id).order_by(AccountMovement.id.asc())
+        ).all()
+        assert [(m.kind, m.amount_minor) for m in movements] == [
+            ("opening", 90_000), ("expense", -1200), ("expense", -3500), ("expense", -4800),
+        ]
+        refreshed_fund = db.get(FinancialAccount, fund_id)
+        assert refreshed_fund is not None and refreshed_fund.row_version == 4
+        assert account_balance(db, refreshed_fund) == 90_000 - (1200 + 3500 + 4800)
 
     assert outcome["initSnap"] == "海外订阅|20.00|USD"
     assert outcome["p1"] == p1_id
@@ -1736,21 +1867,33 @@ def test_j3_real_edge_recurring_continue_reload_and_lost_ack_reconcile(
     assert outcome["afterReload1"]["currency"] == "CNY"
     assert outcome["afterReload1"]["category"] == "通勤"
     assert outcome["afterReload1"]["amount"] == ""
+    assert outcome["afterReload1"]["carriedAcct"] == fund_pub
+    assert outcome["afterReload1"]["carriedRowVer"] == 2
+    assert outcome["afterReload1"]["carriedExpAmt"] == ""
+    assert outcome["afterReload1"]["carriedAcctAmt"] == ""
     assert outcome["afterReload1"]["paymentInput"] == p1_id
     assert f"payment_id={p1_id}" in outcome["afterReload1"]["returnHref"]
-    assert outcome["afterReconcile2"]["merchant"] == "第二笔门店"
-    assert outcome["afterReconcile2"]["currency"] == "CNY"
-    assert outcome["afterReconcile2"]["category"] == "办公"
-    assert outcome["afterReconcile2"]["amount"] == ""
     assert outcome["afterReconcile2"]["carriedAcct"] == fund_pub
-    assert outcome["afterReconcile2"]["carriedRowVer"] >= 1
-    assert outcome["afterReconcile2"]["carriedExpAmt"] == ""
-    assert outcome["afterReconcile2"]["carriedAcctAmt"] == ""
-    assert outcome["afterReconcile2"]["paymentInput"] == p2_id
-    assert f"payment_id={p2_id}" in outcome["afterReconcile2"]["returnHref"]
-    assert f"payment_id={p1_id}" not in outcome["afterReconcile2"]["returnHref"]
+    assert outcome["afterReconcile2"]["carriedRowVer"] == 3
+    assert outcome["afterReload2"]["merchant"] == "第二笔门店"
+    assert outcome["afterReload2"]["currency"] == "CNY"
+    assert outcome["afterReload2"]["category"] == "办公"
+    assert outcome["afterReload2"]["amount"] == ""
+    assert outcome["afterReload2"]["carriedAcct"] == fund_pub
+    assert outcome["afterReload2"]["carriedRowVer"] == 3
+    assert outcome["afterReload2"]["carriedExpAmt"] == ""
+    assert outcome["afterReload2"]["carriedAcctAmt"] == ""
+    assert outcome["afterReload2"]["paymentInput"] == p2_id
+    assert f"payment_id={p2_id}" in outcome["afterReload2"]["returnHref"]
     assert f"payment_id={p3_id}" in outcome["result3"]["primaryHref"]
     assert f"payment_id={p3_id}" in outcome["result3"]["topbarHref"]
     assert f"return_payment_expense_id={p3_id}" in outcome["result3"]["detailHref"]
     assert f"payment_id={p3_id}" in outcome["occurrenceSnap"]
     assert outcome["occurrenceSnap"].endswith("|true")
+    assert outcome["afterReload4"]["merchant"] == "海外订阅"
+    assert outcome["afterReload4"]["currency"] == "USD"
+    assert outcome["afterReload4"]["funding"] == "[]"
+    assert outcome["afterReload4"]["paymentInput"] == p4_id
+    assert f"payment_id={p4_id}" in outcome["afterReload4"]["returnHref"]
+    assert "carried_" not in outcome["afterReload4"]["search"]
+    assert outcome["fundingLandedPath"] == f"/web/expenses/{p5_id}/funding"
