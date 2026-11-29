@@ -80,6 +80,8 @@ function createManualNodes(elements, scope) {
   const timeDisclosure = hasTimeFields ? { open: false } : null;
   const dateSummary = { textContent: "" };
   const selectorMap = [
+    ["[data-manual-legacy-time]", null],
+    ["[data-manual-modern-time-template]", null],
     ["[data-manual-time] .product-disclosure > summary", timeZoneSummary],
     ["[data-manual-time] .product-disclosure", timeDisclosure],
     ["[data-manual-date-value]", dateSummary],
@@ -2864,6 +2866,91 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
     assert.equal(hLegacy422.window.TicketboxManualDrafts.read(hLegacy422.refA).values.time_precision, undefined);
   }
 
+  async function verifyRound38DateEditAndContinueTimeOnLegacy422() {
+    const h422 = await mountLegacy422Harness();
+    h422.elements.spent_at.value = "2026-11-28T08:00";
+    // R38-A2 / R38-B1: Opening a date_only editing draft on a 22-field 422 page and editing spent_at
+    // updates user_local_date (and switches precision to instant when wall clock is typed):
+    const refDateEdit = "6".repeat(31) + "d";
+    h422.window.TicketboxManualDrafts.save(h422.scope, refDateEdit, "editing", {
+      amount_major: "30.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "日期修改店", category: "餐饮", spent_at: "", note: "",
+      time_precision: "date_only", calendar_revision: "1", user_local_date: "2026-10-31",
+      source_timezone: "Asia/Shanghai", source_utc_offset_seconds: "", accounting_date: "",
+    });
+    h422.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refDateEdit;
+    h422.window.location.hash = "#manual-" + refDateEdit;
+    h422.window.listeners.hashchange();
+    await flush();
+    h422.elements.spent_at.value = "2026-11-02T09:00";
+    h422.form.listeners.input({ target: h422.elements.spent_at, isTrusted: true });
+    const afterDateEdit = h422.window.TicketboxManualDrafts.read(refDateEdit).values;
+    assert.equal(afterDateEdit.time_precision, "instant");
+    assert.equal(afterDateEdit.user_local_date, "2026-11-02");
+    assert.equal(afterDateEdit.spent_at, "2026-11-02T09:00");
+
+    // R38-A3 / R38-B2: Reconciling an afterSave="continue" draft from March on a 22-field 422 page
+    // uses the page/server fresh clock rather than carrying March 1 into the next bill:
+    const hCont = makeManualHarness({ withTimeFields: false, skipAutoMount: true });
+    hCont.form.dataset.manualDraftResult = "rejected";
+    hCont.elements.spent_at.value = "2026-11-28T08:00";
+    const docCont = {
+      querySelector: sel => (
+        sel.includes("scope") ? hCont.form : sel.includes("actions") ? hCont.actions :
+        sel.includes("saved-banner") ? hCont.savedBanner : sel.includes("manual-error") ? hCont.errorBox : hCont.shelf
+      ),
+      createElement: tag => ({ tagName: String(tag || "").toUpperCase(), textContent: "", dataset: {}, append() {}, setAttribute() {} }),
+    };
+    vm.runInNewContext(manualSrc, { window: hCont.window, document: docCont, URL, CustomEvent: class { constructor(t) { this.type = t; } } });
+    await flush();
+    const refMarch = "6".repeat(31) + "e";
+    const marchVals = {
+      amount_major: "15.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "三月连记店", category: "餐饮", spent_at: "2026-03-01T09:00", note: "",
+      time_precision: "instant", calendar_revision: "1", user_local_date: "2026-03-01",
+      source_timezone: "Asia/Shanghai", source_utc_offset_seconds: "28800", accounting_date: "2026-03-01",
+    };
+    const savedMarch = hCont.window.TicketboxManualDrafts.save(hCont.scope, refMarch, "submitted", marchVals, "", "continue");
+    hCont.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refMarch;
+    hCont.window.location.hash = "#manual-" + refMarch;
+    hCont.window.listeners.hashchange();
+    await flush();
+    const ackJson = JSON.stringify({ scope: hCont.scope, clientRef: refMarch, originalTarget: { expenseId: 77, rowVersion: 1 } });
+    const checkJson = JSON.stringify({ status: "matched", checkedValues: JSON.stringify(savedMarch.values) });
+    hCont.state.resolveBody(`<section data-manual-result-surface><div data-manual-draft-ack='${ackJson}' data-manual-receipt-check='${checkJson}'></div></section>`);
+    await flush();
+    assert.equal(hCont.window.TicketboxManualDrafts.read(refMarch), null);
+    assert.equal(hCont.elements.spent_at.value, "2026-11-28T08:00");
+    assert.equal(hCont.elements.user_local_date.value, "2026-11-28");
+    assert.equal(hCont.elements.accounting_date.value, "");
+  }
+
+  async function verifyRound38PreUpgradeBlockedMultilineRecovery() {
+    // R38-A1: Pre-upgrade falsely persisted blocked/conflict multiline draft re-verifies and retires when matched,
+    // while mutated multiline stays blocked/conflict and bare acknowledge() stays false:
+    const hPre = makeManualHarness({});
+    await flush();
+    const refPre = "6".repeat(31) + "f";
+    const valsMatch = {
+      amount_major: "26.00", currency_code: "CNY", home_currency_code: "CNY",
+      merchant: "升级恢复店", category: "餐饮", spent_at: "2026-10-08T12:00", note: "meal\ntrain",
+    };
+    const recPre = hPre.window.TicketboxManualDrafts.save(hPre.scope, refPre, "blocked", valsMatch, "conflict");
+    assert.equal(hPre.window.TicketboxManualDrafts.acknowledge({ scope: hPre.scope, clientRef: refPre }), false);
+    hPre.window.location.href = "https://ticketbox.test/web/expenses/new#manual-" + refPre;
+    hPre.window.location.hash = "#manual-" + refPre;
+    hPre.window.listeners.hashchange();
+    await flush();
+    assert.equal(hPre.form.dataset.manualDraftState, "blocked");
+    assert.ok(typeof hPre.state.resolveBody === "function");
+    const ackPre = JSON.stringify({ scope: hPre.scope, clientRef: refPre, originalTarget: { expenseId: 88, rowVersion: 1 } });
+    const chkPre = JSON.stringify({ status: "matched", checkedValues: JSON.stringify(recPre.values) });
+    hPre.state.resolveBody(`<section data-manual-result-surface><div data-manual-draft-ack='${ackPre}' data-manual-receipt-check='${chkPre}'></div></section>`);
+    await flush();
+    assert.equal(hPre.window.TicketboxManualDrafts.read(refPre), null);
+    assert.equal(hPre.form.dataset.manualDraftState, "editing");
+  }
+
   await verifyRound11CategoryInvariants();
   await verifyConflictedDraftNeverAutoDeletes();
   const reconciledContinueUrl = await verifyRecurringLostAckReconcileParity();
@@ -2874,6 +2961,8 @@ function makeDrawerHarness(withOutOfBatchRow99 = false, failRow42Fetch = false, 
   await verifyRound36DstOffsetSelectAndEightFundingCap();
   await verifyRound37ZoneSummaryParity();
   await verifyRound37Legacy422ShelfParity();
+  await verifyRound38DateEditAndContinueTimeOnLegacy422();
+  await verifyRound38PreUpgradeBlockedMultilineRecovery();
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;

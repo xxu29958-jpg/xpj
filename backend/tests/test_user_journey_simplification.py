@@ -2029,6 +2029,51 @@ def _seed_prefix_crlf_manual_receipt(
     return expense.id
 
 
+def _seed_march_manual_receipt(
+    db, *, ledger_id: str, account_id: int, device_id: int, client_ref: str, cal_rev: int
+) -> int:
+    from datetime import timedelta
+
+    from app.models import ApiIdempotencyKey
+    from app.routes import web_expense_create
+    from app.services.expense_response_service import expense_to_response
+    from app.services.expense_service._create import _insert_manual_expense
+    from app.services.manual_expense_receipt import (
+        _manual_receipt_key,
+        _manual_request_fingerprint,
+        local_ref_storage_key,
+    )
+    from app.services.time_service import now_utc
+
+    march_payload = web_expense_create._manual_expense_payload(
+        amount_major="15.00", currency_code="CNY", merchant="三月连记历史店",
+        category="餐饮", note="", spent_at="2026-03-01T09:00",
+        client_ref=client_ref, home_currency="CNY",
+        time_fields={
+            "time_precision": "instant", "calendar_revision": str(cal_rev), "user_local_date": "2026-03-01",
+            "source_timezone": "Asia/Shanghai", "source_utc_offset_seconds": "28800", "accounting_date": "2026-03-01",
+        },
+    )
+    march_payload.funding = []
+    fp = _manual_request_fingerprint(march_payload)
+    expense = _insert_manual_expense(
+        db, march_payload, ledger_id,
+        draft_idempotency_key=local_ref_storage_key(device_id, client_ref),
+        draft_request_fingerprint=fp, actor_account_id=account_id, actor_device_id=device_id,
+    )
+    receipt = expense_to_response(db, tenant_id=ledger_id, expense=expense)
+    now = now_utc()
+    db.add(ApiIdempotencyKey(
+        tenant_id=ledger_id, idempotency_key=_manual_receipt_key(device_id, client_ref),
+        operation="create_manual_expense", target_type="expense", resource_type="expense",
+        resource_id=str(expense.id), request_fingerprint=fp, status="succeeded",
+        response_body=receipt.model_dump(mode="json"), created_at=now, completed_at=now,
+        expires_at=now + timedelta(days=30),
+    ))
+    db.commit()
+    return expense.id
+
+
 def _edge_fresh_multiline_reconcile(cdp, page, port: int, ledger_id: str) -> str:
     new_url = f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
     ref_fresh = _poll_edge_value(
@@ -2057,7 +2102,7 @@ def _edge_fresh_multiline_reconcile(cdp, page, port: int, ledger_id: str) -> str
 
 
 def _edge_prefix_crlf_reconcile_and_retry(
-    cdp, page, nav_frame_id: str, port: int, cal_rev: int, ref_crlf_rec: str, ref_crlf_ret: str
+    cdp, page, nav_frame_id: str, port: int, ledger_id: str, cal_rev: int, ref_crlf_rec: str, ref_crlf_ret: str
 ) -> dict[str, str]:
     crlf_base = {
         "amount_major": "26.00", "currency_code": "CNY", "home_currency_code": "CNY",
@@ -2065,21 +2110,44 @@ def _edge_prefix_crlf_reconcile_and_retry(
         "time_precision": "instant", "calendar_revision": str(cal_rev), "user_local_date": "2026-11-01",
         "source_timezone": "America/New_York", "source_utc_offset_seconds": "-14400", "accounting_date": "2026-11-01",
     }
-    crlf_reconciled = _poll_edge_value(
+    # R38-A1 (1): Start from pre-upgrade persisted blocked/conflict multiline draft -> reopen #manual-<ref> -> auto-retires!
+    pre_blocked_rec = _poll_edge_value(
         cdp, page,
         f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
         f'const d = window.TicketboxManualDrafts; const scope = JSON.parse(f.dataset.manualDraftScope); '
-        f'if (!window.__seededCrlfRec) {{ window.__seededCrlfRec = 1; d.save(scope, {json.dumps(ref_crlf_rec)}, "submitted", {json.dumps(crlf_base)}); '
+        f'if (!window.__seededPreBlocked) {{ window.__seededPreBlocked = 1; '
+        f'd.save(scope, {json.dumps(ref_crlf_rec)}, "blocked", {json.dumps(crlf_base)}, "conflict"); '
         f'location.hash = "#manual-" + {json.dumps(ref_crlf_rec)}; return ""; }} '
-        f'return f.dataset.manualDraftState === "editing" && d.read({json.dumps(ref_crlf_rec)}) === null ? "crlf_matched" : ""; }})()',
+        f'return f.dataset.manualDraftState === "editing" && d.read({json.dumps(ref_crlf_rec)}) === null ? "pre_blocked_recovered" : ""; }})()',
     )
+    # R38-A1 (2): Start from pre-upgrade persisted blocked/conflict multiline draft -> open /web/expenses/new/result ("查看保存结果") -> matched & retires!
+    res_href = _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const d = window.TicketboxManualDrafts; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'const r = d.save(scope, {json.dumps(ref_crlf_rec)}, "blocked", {json.dumps(crlf_base)}, "conflict"); '
+        f'const u = new URL("/web/expenses/new/result", location.href); u.searchParams.set("ledger_id", {json.dumps(ledger_id)}); '
+        f'u.searchParams.set("client_ref", {json.dumps(ref_crlf_rec)}); u.searchParams.set("draft_scope", JSON.stringify(scope)); '
+        f'u.searchParams.set("draft_values", JSON.stringify(r.values)); return u.href; }})()',
+    )
+    nav_res = page.request("Page.navigate", {"url": res_href})
+    cdp._wait_for_document(page, nav_res, f"http://127.0.0.1:{port}/web/expenses/new/result")
+    result_surface_recovered = _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const h = document.querySelector("[data-manual-result-heading]")?.textContent || ""; '
+        f'return h.includes("已保存") && window.TicketboxManualDrafts?.read({json.dumps(ref_crlf_rec)}) === null ? "result_ok" : ""; }})()',
+    )
+    nav_back = page.request("Page.navigate", {"url": f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"})
+    cdp._wait_for_document(page, nav_back, f"http://127.0.0.1:{port}/web/expenses/new")
+    # R38-A1 (3) Negative: Pre-upgrade blocked/conflict with mutated "meal\ntaxi" MUST stay blocked/conflict!
     mutated_js = json.dumps({**crlf_base, "note": "meal\ntaxi"})
     conflict_snap = _poll_edge_value(
         cdp, page,
         f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
         f'const d = window.TicketboxManualDrafts; const scope = JSON.parse(f.dataset.manualDraftScope); '
-        f'if (!window.__seededCrlfMut) {{ window.__seededCrlfMut = 1; d.save(scope, {json.dumps(ref_crlf_rec)}, "submitted", {mutated_js}); '
+        f'if (!window.__seededCrlfMut) {{ window.__seededCrlfMut = 1; d.save(scope, {json.dumps(ref_crlf_rec)}, "blocked", {mutated_js}, "conflict"); '
         f'location.hash = "#manual-" + {json.dumps(ref_crlf_rec)}; return ""; }} '
+        f'if (f.dataset.manualReconciling) return ""; '
         f'const rec = d.read({json.dumps(ref_crlf_rec)}); '
         f'if (!rec || rec.serverResult !== "conflict" || f.dataset.manualDraftState !== "blocked") return ""; '
         f'const ackOk = d.acknowledge({{ scope, clientRef: {json.dumps(ref_crlf_rec)} }}); '
@@ -2102,7 +2170,10 @@ def _edge_prefix_crlf_reconcile_and_retry(
         cdp, page,
         f'document.readyState === "complete" && window.TicketboxManualDrafts?.read({json.dumps(ref_crlf_ret)}) === null ? "acked" : ""',
     )
-    return {"crlfReconciled": crlf_reconciled, "conflictSnap": conflict_snap, "crlfRetryAcked": crlf_retry_acked}
+    return {
+        "crlfReconciled": pre_blocked_rec, "resultRecovered": result_surface_recovered,
+        "conflictSnap": conflict_snap, "crlfRetryAcked": crlf_retry_acked,
+    }
 
 
 def _edge_seed_shelf_and_open_legacy_422(
@@ -2191,8 +2262,80 @@ def _edge_legacy_422_shelf_actions(
     }
 
 
+def _post_legacy_422_page(cdp, page, nav_frame_id: str, port: int, ledger_id: str) -> None:
+    new_url = f"http://127.0.0.1:{port}/web/expenses/new?ledger_id={ledger_id}"
+    nav_clean = page.request("Page.navigate", {"url": new_url})
+    cdp._wait_for_document(page, nav_clean, f"http://127.0.0.1:{port}/web/expenses/new")
+    _poll_edge_value(
+        cdp, page,
+        '(() => { const f = document.querySelector("[data-manual-draft-scope]"); '
+        'if (f?.dataset.manualDraftState !== "editing") return ""; '
+        '["time_precision","calendar_revision","user_local_date","source_timezone","source_utc_offset_seconds","accounting_date"]'
+        '.forEach(n => f.querySelectorAll(`[name="${n}"]`).forEach(el => el.remove())); '
+        'f.elements.amount_major.value = "not-a-number"; f.elements.spent_at.value = "2026-11-02T09:00"; '
+        'f.submit(); return "posted_legacy_422"; })()',
+    )
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/new", timeout=10.0)
+
+
+def _edge_r38_date_edit_and_march_continue_from_422(
+    cdp, page, nav_frame_id: str, port: int, ledger_id: str, cal_rev: int, ref_march: str
+) -> None:
+    ref_date_only = "8" * 31 + "3"
+    date_draft = json.dumps({
+        "amount_major": "51.00", "currency_code": "CNY", "home_currency_code": "CNY",
+        "merchant": "跨月改日期店", "category": "办公", "spent_at": "", "note": "",
+        "time_precision": "date_only", "calendar_revision": str(cal_rev), "user_local_date": "2026-10-31",
+        "source_timezone": "Asia/Shanghai", "source_utc_offset_seconds": "", "accounting_date": "",
+    })
+    march_draft = json.dumps({
+        "amount_major": "15.00", "currency_code": "CNY", "home_currency_code": "CNY",
+        "merchant": "三月连记历史店", "category": "餐饮", "spent_at": "2026-03-01T09:00", "note": "",
+        "time_precision": "instant", "calendar_revision": str(cal_rev), "user_local_date": "2026-03-01",
+        "source_timezone": "Asia/Shanghai", "source_utc_offset_seconds": "28800", "accounting_date": "2026-03-01",
+    })
+    _post_legacy_422_page(cdp, page, nav_frame_id, port, ledger_id)
+    # R38-A2 / R38-B1: Open date_only (2026-10-31) draft on genuine 22-field 422 page, change visible date to 2026-11-02, submit:
+    _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const err = document.querySelector("[data-manual-error]"); const d = window.TicketboxManualDrafts; '
+        f'if (document.readyState !== "complete" || !f || !err || err.hidden) return ""; '
+        f'if (!window.__seededR38Date) {{ window.__seededR38Date = 1; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        f'd.save(scope, {json.dumps(ref_date_only)}, "editing", {date_draft}); '
+        f'd.save(scope, {json.dumps(ref_march)}, "submitted", {march_draft}, "", "continue"); '
+        f'f.elements.amount_major.value = "12.00"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'location.hash = "#manual-" + {json.dumps(ref_date_only)}; return ""; }} '
+        f'if (f.elements.merchant.value !== "跨月改日期店" || !f.elements.user_local_date || f.elements.user_local_date.type === "hidden") return ""; '
+        f'f.elements.user_local_date.value = "2026-11-02"; f.elements.user_local_date.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'f.querySelector("[data-manual-submit]").click(); return "posted_date_only"; }})()',
+    )
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    _poll_edge_value(
+        cdp, page,
+        f'document.readyState === "complete" && window.TicketboxManualDrafts?.read({json.dumps(ref_date_only)}) === null ? "acked_date" : ""',
+    )
+    # R38-A3 / R38-B2: Open March afterSave=continue draft on genuine 22-field 422 page -> reconciles -> enter ONLY 2.30 & save!
+    _post_legacy_422_page(cdp, page, nav_frame_id, port, ledger_id)
+    _poll_edge_value(
+        cdp, page,
+        f'(() => {{ const f = document.querySelector("[data-manual-draft-scope]"); '
+        f'const err = document.querySelector("[data-manual-error]"); const d = window.TicketboxManualDrafts; '
+        f'if (document.readyState !== "complete" || !f || !err || err.hidden) return ""; '
+        f'if (!window.__openedMarch422) {{ window.__openedMarch422 = 1; '
+        f'f.elements.amount_major.value = "12.00"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'location.hash = "#manual-" + {json.dumps(ref_march)}; return ""; }} '
+        f'if (d.read({json.dumps(ref_march)}) !== null || f.dataset.manualDraftState !== "editing") return ""; '
+        f'f.elements.amount_major.value = "2.30"; f.elements.amount_major.dispatchEvent(new Event("input", {{bubbles: true}})); '
+        f'f.querySelector("[data-manual-submit]").click(); return "posted_next_230"; }})()',
+    )
+    assert page.wait_for_document(nav_frame_id, f"http://127.0.0.1:{port}/web/expenses/", timeout=10.0)
+    _poll_edge_value(cdp, page, 'document.readyState === "complete" ? "done_230" : ""')
+
+
 def _run_edge_r37_probe(
-    edge: str, cdp, profile: Path, port: int, ledger_id: str, cal_rev: int, ref_crlf_rec: str, ref_crlf_ret: str
+    edge: str, cdp, profile: Path, port: int, ledger_id: str, cal_rev: int,
+    ref_crlf_rec: str, ref_crlf_ret: str, ref_march: str,
 ) -> dict[str, object]:
     profile.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
@@ -2216,17 +2359,56 @@ def _run_edge_r37_probe(
         frame_id = str(nav["frameId"])
         fresh_reconciled = _edge_fresh_multiline_reconcile(cdp, page, port, ledger_id)
         part_crlf = _edge_prefix_crlf_reconcile_and_retry(
-            cdp, page, frame_id, port, cal_rev, ref_crlf_rec, ref_crlf_ret
+            cdp, page, frame_id, port, ledger_id, cal_rev, ref_crlf_rec, ref_crlf_ret
         )
         part_422 = _edge_legacy_422_shelf_actions(cdp, page, frame_id, port, ledger_id, cal_rev)
+        _edge_r38_date_edit_and_march_continue_from_422(cdp, page, frame_id, port, ledger_id, cal_rev, ref_march)
         return {"freshReconciled": fresh_reconciled, **part_crlf, **part_422}
     finally:
         cdp._stop_edge(proc, page=page, browser_endpoint=browser_ep)
 
 
+def _assert_r38_json_api_newline_fingerprint_symmetry(installed_web: _InstalledWeb, session_token: str) -> None:
+    from uuid import uuid4 as _uuid4
+
+    from tests._runtime_protocol import current_protocol_headers
+
+    headers = current_protocol_headers({"Authorization": f"Bearer {session_token}"})
+    # Order 1: CRLF first (200), exact CRLF replay (200), LF second (422 idempotency_key_reused):
+    ref_crlf_first = str(_uuid4())
+    r1 = installed_web.browser.post(
+        "/api/expenses/manual", headers=headers,
+        json={"client_ref": ref_crlf_first, "home_currency_code": "CNY", "amount_cents": 1200, "merchant": "JSON对称A", "category": "餐饮", "note": "meal\r\ntrain"},
+    )
+    assert r1.status_code == 200, r1.text
+    r1_same = installed_web.browser.post(
+        "/api/expenses/manual", headers=headers,
+        json={"client_ref": ref_crlf_first, "home_currency_code": "CNY", "amount_cents": 1200, "merchant": "JSON对称A", "category": "餐饮", "note": "meal\r\ntrain"},
+    )
+    assert r1_same.status_code == 200 and r1_same.json()["id"] == r1.json()["id"]
+    r1_lf = installed_web.browser.post(
+        "/api/expenses/manual", headers=headers,
+        json={"client_ref": ref_crlf_first, "home_currency_code": "CNY", "amount_cents": 1200, "merchant": "JSON对称A", "category": "餐饮", "note": "meal\ntrain"},
+    )
+    assert r1_lf.status_code == 422 and r1_lf.json()["error"] == "idempotency_key_reused"
+    # Order 2: LF first (200), CRLF second (422 idempotency_key_reused):
+    ref_lf_first = str(_uuid4())
+    r2 = installed_web.browser.post(
+        "/api/expenses/manual", headers=headers,
+        json={"client_ref": ref_lf_first, "home_currency_code": "CNY", "amount_cents": 1300, "merchant": "JSON对称B", "category": "餐饮", "note": "meal\ntrain"},
+    )
+    assert r2.status_code == 200, r2.text
+    r2_crlf = installed_web.browser.post(
+        "/api/expenses/manual", headers=headers,
+        json={"client_ref": ref_lf_first, "home_currency_code": "CNY", "amount_cents": 1300, "merchant": "JSON对称B", "category": "餐饮", "note": "meal\r\ntrain"},
+    )
+    assert r2_crlf.status_code == 422 and r2_crlf.json()["error"] == "idempotency_key_reused"
+
+
 def _assert_r37_edge_and_db_outcome(outcome: dict[str, object], ledger_id: str, device_id: int) -> None:
     assert outcome["freshReconciled"] == "reconciled"
-    assert outcome["crlfReconciled"] == "crlf_matched"
+    assert outcome["crlfReconciled"] == "pre_blocked_recovered"
+    assert outcome["resultRecovered"] == "result_ok"
     assert outcome["conflictSnap"] == "blocked|conflict|false"
     assert outcome["crlfRetryAcked"] == "acked"
     assert outcome["zoneSummary"] == "发生地区与账务归属 · America/New_York"
@@ -2237,19 +2419,35 @@ def _assert_r37_edge_and_db_outcome(outcome: dict[str, object], ledger_id: str, 
     for key, val in outcome["expectedNycTime"].items():
         assert saved_edit[key] == val, f"{key}: {saved_edit.get(key)} != {val}"
     assert outcome["subAcked"] == "acked_sub"
+    now_ref = now_utc()
     with SessionLocal() as db:
         rows = db.scalars(select(Expense).where(Expense.tenant_id == ledger_id).order_by(Expense.id.asc())).all()
-        assert [(r.merchant, r.amount_cents, r.note) for r in rows] == [
+        by_merch = {r.merchant: r for r in rows}
+        assert [(r.merchant, r.amount_cents, r.note) for r in rows if not (r.merchant or "").startswith("JSON对称")] == [
             ("历史CRLF回执店", 2600, "meal\r\ntrain"),
             ("历史CRLF重试店", 3100, "meal\r\ntrain"),
+            ("三月连记历史店", 1500, ""),
             ("多行新提交店", 1850, "meal\ntrain"),
             ("纽约重提架店", 6800, "meal\ntrain"),
+            ("跨月改日期店", 5100, ""),
+            ("三月连记历史店", 230, ""),
         ]
-        nyc_sub = rows[3]
+        nyc_sub = by_merch["纽约重提架店"]
         assert nyc_sub.draft_idempotency_key == f"{device_id}:{outcome['refSub']}"
         assert nyc_sub.source_timezone == "America/New_York"
         assert nyc_sub.source_utc_offset_seconds == -14400
         assert nyc_sub.accounting_date == date(2026, 11, 1)
+        date_edited = by_merch["跨月改日期店"]
+        assert date_edited.time_precision == "date_only"
+        assert date_edited.user_local_date == date(2026, 11, 2)
+        assert date_edited.accounting_date == date(2026, 11, 2)
+        march_rows = [r for r in rows if r.merchant == "三月连记历史店"]
+        assert [(r.amount_cents, r.accounting_date) for r in march_rows] == [
+            (1500, date(2026, 3, 1)),
+            (230, march_rows[1].accounting_date),
+        ]
+        assert march_rows[1].accounting_date != date(2026, 3, 1)
+        assert abs((march_rows[1].expense_time - now_ref).total_seconds()) < 30
 
 
 def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
@@ -2261,7 +2459,8 @@ def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
 
     ledger_id = installed_web.shared_ledger_id
     session_token = _connect_local_session(installed_web, ledger_id=ledger_id, next_url="/web/expenses/new")
-    ref_crlf_rec, ref_crlf_ret = "9" * 31 + "1", "9" * 31 + "2"
+    _assert_r38_json_api_newline_fingerprint_symmetry(installed_web, session_token)
+    ref_crlf_rec, ref_crlf_ret, ref_march = "9" * 31 + "1", "9" * 31 + "2", "9" * 31 + "3"
     with SessionLocal() as db:
         resolve_write_capability(db)
         tok = db.scalar(select(AuthToken).where(AuthToken.token_hash == hash_secret(session_token)))
@@ -2274,6 +2473,10 @@ def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
         _seed_prefix_crlf_manual_receipt(
             db, ledger_id=ledger_id, account_id=tok.account_id, device_id=device_id,
             client_ref=ref_crlf_ret, amount_cents=3100, merchant="历史CRLF重试店", cal_rev=cal_rev,
+        )
+        _seed_march_manual_receipt(
+            db, ledger_id=ledger_id, account_id=tok.account_id, device_id=device_id,
+            client_ref=ref_march, cal_rev=cal_rev,
         )
     edge, cdp = browser_runtime._discover_database_browser(), browser_runtime._edge_cdp()
     initial_path = f"/web/expenses/new?ledger_id={ledger_id}"
@@ -2299,7 +2502,7 @@ def test_j5b_real_edge_multiline_note_and_legacy_422_draft_shelf_parity(
                 while not server.started and time.monotonic() < deadline:
                     time.sleep(0.02)
                 outcome = _run_edge_r37_probe(
-                    edge, cdp, tmp_path / "edge-r37", port, ledger_id, cal_rev, ref_crlf_rec, ref_crlf_ret
+                    edge, cdp, tmp_path / "edge-r37", port, ledger_id, cal_rev, ref_crlf_rec, ref_crlf_ret, ref_march
                 )
             finally:
                 app.routes[:] = [r for r in app.routes if getattr(r, "path", "") != "/__test_r37_edge_session"]

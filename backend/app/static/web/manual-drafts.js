@@ -163,9 +163,20 @@
       return records.sort((left, right) => right.updatedAt - left.updatedAt);
     }
 
-    function acknowledge(ack, continuedValues) {
+    function isVerifiedMultilineConflictMatch(record, verifiedSerializedValues) {
+      return typeof verifiedSerializedValues === "string" &&
+        verifiedSerializedValues.length > 0 &&
+        typeof record.values.note === "string" &&
+        record.values.note.includes("\n") &&
+        JSON.stringify(fieldValues(record.values)) === verifiedSerializedValues;
+    }
+
+    function acknowledge(ack, continuedValues, verifiedSerializedValues) {
       const record = read(ack.clientRef);
-      if (!record || record.serverResult === "conflict" || !matches(record.scope, scopeValue(ack.scope))) return false;
+      if (!record || !matches(record.scope, scopeValue(ack.scope))) return false;
+      if (record.serverResult === "conflict" && !isVerifiedMultilineConflictMatch(record, verifiedSerializedValues)) {
+        return false;
+      }
       if (continuedValues === undefined) window.localStorage.removeItem(key(ack.clientRef));
       else {
         const next = {...record, phase: "editing", values: fieldValues(continuedValues), updatedAt: Date.now()};

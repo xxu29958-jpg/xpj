@@ -211,13 +211,14 @@ def _claim_manual_idempotency(
     device_id: int,
     payload: ExpenseManualCreateRequest,
     fingerprint: str,
+    allow_legacy_web_crlf_note: bool,
 ):
     receipt_key = _manual_receipt_key(device_id, payload.client_ref)
     claim = claim_idempotency_key(
         db, tenant_id=tenant_id, idempotency_key=receipt_key,
         operation="create_manual_expense", request_fingerprint=fingerprint, target_type="expense",
     )
-    if claim.kind is IdempotencyOutcomeKind.FINGERPRINT_MISMATCH:
+    if allow_legacy_web_crlf_note and claim.kind is IdempotencyOutcomeKind.FINGERPRINT_MISMATCH:
         legacy_fp = _legacy_crlf_manual_fingerprint(payload)
         if legacy_fp is not None:
             claim = claim_idempotency_key(
@@ -235,17 +236,25 @@ def _guard_existing_manual_expense(
     tenant_id: str,
     key: str,
     payload: ExpenseManualCreateRequest,
+    fingerprint: str,
+    allow_legacy_web_crlf_note: bool,
 ) -> None:
     existing = _find_manual_expense_by_key(db, tenant_id, key)
     if existing is None:
         return
-    if not matches_manual_request_fingerprint(payload, existing.draft_request_fingerprint):
+    fp_ok = (
+        matches_manual_request_fingerprint(payload, existing.draft_request_fingerprint)
+        if allow_legacy_web_crlf_note
+        else existing.draft_request_fingerprint == fingerprint
+    )
+    if not fp_ok:
         raise AppError("idempotency_key_reused", status_code=422)
     raise _manual_review_error(existing.id)
 
 
 def create_manual_expense(db: Session, payload: ExpenseManualCreateRequest, auth: AuthContext, *, commit: bool = True,
-                          credit_fee: CreditFeeObligation | None = None) -> ExpenseResponse:
+                          credit_fee: CreditFeeObligation | None = None,
+                          allow_legacy_web_crlf_note: bool = False) -> ExpenseResponse:
     """Accept the original manual request and its typed response in one transaction."""
     from app.services.pending_fx_task_service import prepare_pending_expense_fx, submit_pending_expense_fx
     lock_and_revalidate_mutation_actor(
@@ -257,7 +266,8 @@ def create_manual_expense(db: Session, payload: ExpenseManualCreateRequest, auth
     fingerprint = _manual_request_fingerprint(payload)
     try:
         claim = _claim_manual_idempotency(
-            db, tenant_id=tenant_id, device_id=auth.device_id, payload=payload, fingerprint=fingerprint,
+            db, tenant_id=tenant_id, device_id=auth.device_id, payload=payload,
+            fingerprint=fingerprint, allow_legacy_web_crlf_note=allow_legacy_web_crlf_note,
         )
         if claim.kind is IdempotencyOutcomeKind.FINGERPRINT_MISMATCH:
             raise AppError("idempotency_key_reused", status_code=422)
@@ -265,7 +275,10 @@ def create_manual_expense(db: Session, payload: ExpenseManualCreateRequest, auth
             raise AppError("idempotency_key_in_progress", status_code=409)
         if claim.kind is IdempotencyOutcomeKind.HIT:
             return _manual_receipt(claim.row)
-        _guard_existing_manual_expense(db, tenant_id=tenant_id, key=key, payload=payload)
+        _guard_existing_manual_expense(
+            db, tenant_id=tenant_id, key=key, payload=payload,
+            fingerprint=fingerprint, allow_legacy_web_crlf_note=allow_legacy_web_crlf_note,
+        )
         validate_currency_payload_money_command(payload, amount_was_explicit=payload.amount_cents is not None)
         expense = _insert_manual_expense(db, payload, tenant_id, draft_idempotency_key=key,
             draft_request_fingerprint=fingerprint, actor_account_id=auth.account_id, actor_device_id=auth.device_id,

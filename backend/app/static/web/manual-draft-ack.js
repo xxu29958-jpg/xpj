@@ -374,6 +374,10 @@
     return restoreInitialOrCheckState(ack, check, initialSurface);
   }
 
+  function hasMultilineNote(record) {
+    return Boolean(record && typeof record.values?.note === "string" && record.values.note.includes("\n"));
+  }
+
   async function verifyRecordInsideLock(ack, record, check, initialSurface, opts) {
     if (!record) return handleEmptyLockedRecord(ack, check, initialSurface, opts);
     const originalHref = resolveOriginalHref(ack, check);
@@ -383,7 +387,7 @@
       restoreForeignSurface(initialSurface, originalHref, opts.forceNetwork);
       return false;
     }
-    if (record.serverResult === "conflict") {
+    if (record.serverResult === "conflict" && !hasMultilineNote(record)) {
       retainedTargetSerialized = "";
       sawLocalDraft = false;
       presentConflictFeedback(originalHref);
@@ -406,7 +410,7 @@
       const record = drafts.read(ack.clientRef);
       if (!record) return {kind: "empty", serialized: ""};
       if (!drafts.matches(record.scope, ack.scope)) return {kind: "foreign", serialized: ""};
-      if (record.serverResult === "conflict") return {kind: "conflict", serialized: ""};
+      if (record.serverResult === "conflict" && !hasMultilineNote(record)) return {kind: "conflict", serialized: ""};
       return {kind: "active", serialized: JSON.stringify(record.values)};
     } catch (_) {
       return {kind: "unreadable", serialized: ""};
@@ -449,6 +453,7 @@
 
   async function runInHeldLock(opts) {
     const existing = drafts.read(ack.clientRef);
+    const verifiedSerialized = existing ? JSON.stringify(existing.values) : "";
     const check = readCheckPayload(document);
     if (!(await verifyRecordInsideLock(ack, existing, check, initialSurface, opts))) return;
     receiptMatched = true;
@@ -460,7 +465,7 @@
       status.textContent = "账单已保存。所选图片已保留，继续核对后即可添加。";
       status.hidden = false;
     }
-    if (drafts.acknowledge(ack)) {
+    if (drafts.acknowledge(ack, undefined, verifiedSerialized)) {
       await window.TicketboxDraftFiles.remove(drafts.key(ack.clientRef));
     }
   }

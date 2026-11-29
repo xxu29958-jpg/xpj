@@ -32,7 +32,8 @@
   <form class="manual-expense-form" method="post" action="/web/expenses/new" aria-label="手动记账表单"
         data-manual-draft-scope="{{ manual_draft_scope | tojson | forceescape }}"
         data-manual-draft-result="{{ manual_draft_result }}"
-        data-manual-draft-error-code="{{ manual_draft_error_code | default('') }}">
+        data-manual-draft-error-code="{{ manual_draft_error_code | default('') }}"{% if fresh_time_form is defined and fresh_time_form %}
+        data-manual-fresh-time="{{ fresh_time_form | tojson | forceescape }}"{% endif %}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="ledger_id" value="{{ form_ledger_id }}">
     <input type="hidden" name="expected_device_public_id" value="{{ form_device_public_id }}">
@@ -89,10 +90,13 @@
       {% if time_form %}
       {% with time_prefix='manual-expense', time_name='spent_at', time_disabled=false %}{% include '_accounting_time_fields.html' %}{% endwith %}
       {% else %}
-      <div class="product-field">
+      <div class="product-field" data-manual-legacy-time>
         <label for="manual-expense-spent-at">发生时间</label>
         <input id="manual-expense-spent-at" class="product-input" name="spent_at" type="datetime-local" value="{{ spent_at }}" required>
       </div>
+      {% if fresh_time_form is defined and fresh_time_form %}
+      <template data-manual-modern-time-template>{% with time_form=fresh_time_form, time_prefix='manual-expense', time_name='spent_at', time_disabled=false %}{% include '_accounting_time_fields.html' %}{% endwith %}</template>
+      {% endif %}
       {% endif %}
       </details>
       <details class="manual-expense-options product-options" open data-manual-options data-start-expanded="{{ 'true' if form_error else 'false' }}">

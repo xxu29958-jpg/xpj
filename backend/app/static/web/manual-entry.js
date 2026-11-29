@@ -116,8 +116,51 @@
     });
   }
 
+  const TIME_FIELD_NAMES = [
+    "time_precision", "calendar_revision", "user_local_date",
+    "source_timezone", "source_utc_offset_seconds", "accounting_date",
+  ];
+  const legacyTimeNode = form.querySelector ? form.querySelector("[data-manual-legacy-time]") : null;
+  let modernTimeNode = null;
+
   function findControl(name) {
     return form.elements.namedItem(name) || controls.find(c => c.name === name) || null;
+  }
+
+  function rebindTimeControls() {
+    const names = new Set(["spent_at", ...TIME_FIELD_NAMES]);
+    for (let i = controls.length - 1; i >= 0; i -= 1) {
+      if (names.has(controls[i].name)) controls.splice(i, 1);
+    }
+    names.forEach(name => {
+      const el = form.elements.namedItem(name);
+      if (el) controls.push(el);
+    });
+  }
+
+  function ensureModernTimeNode() {
+    if (modernTimeNode) return modernTimeNode;
+    const tpl = form.querySelector ? form.querySelector("[data-manual-modern-time-template]") : null;
+    modernTimeNode = tpl?.content?.firstElementChild?.cloneNode?.(true) || null;
+    return modernTimeNode;
+  }
+
+  function syncLegacyOrModernTimeDom(saved) {
+    if (!legacyTimeNode) return;
+    const wantsModern = TIME_FIELD_NAMES.some(name => saved[name] !== undefined);
+    if (wantsModern && legacyTimeNode.parentNode) {
+      const modern = ensureModernTimeNode();
+      if (modern && typeof legacyTimeNode.replaceWith === "function") {
+        legacyTimeNode.replaceWith(modern);
+        rebindTimeControls();
+      }
+      return;
+    }
+    if (!wantsModern && modernTimeNode?.parentNode && typeof modernTimeNode.replaceWith === "function") {
+      modernTimeNode.replaceWith(legacyTimeNode);
+      TIME_FIELD_NAMES.forEach(name => omitted.delete(name));
+      rebindTimeControls();
+    }
   }
 
   function ensureMissingOptionalControls(saved) {
@@ -189,6 +232,7 @@
   }
 
   function showValues(saved) {
+    syncLegacyOrModernTimeDom(saved);
     ensureMissingOptionalControls(saved);
     controls.forEach(control => {
       const value = saved[control.name] ?? "";
@@ -442,9 +486,13 @@
     return {detailHref, amountLabel};
   }
 
+  function hasMultilineNote(record) {
+    return Boolean(record && typeof record.values?.note === "string" && record.values.note.includes("\n"));
+  }
+
   function canReconcileDraftRecord(record) {
     if (typeof window.fetch !== "function" || !record || record.values.original_file) return false;
-    if (isConflictRecord(record)) return false;
+    if (isConflictRecord(record) && !hasMultilineNote(record)) return false;
     return record.phase === "submitted" || record.phase === "blocked";
   }
 
@@ -499,16 +547,33 @@
     }
   }
 
-  function reconciledContinuePayload(check) {
+  function readEmbeddedFreshTimeForm() {
+    const raw = form.dataset ? form.dataset.manualFreshTime : "";
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+
+  function resolveReconciledTimeForm(check) {
+    if (check && check.timeForm && typeof check.timeForm === "object") {
+      syncTimeFormControls(check.timeForm);
+      return check.timeForm;
+    }
+    const embedded = readEmbeddedFreshTimeForm();
+    if (embedded) return embedded;
     const tf = {};
-    ["time_precision", "calendar_revision", "user_local_date", "source_timezone", "source_utc_offset_seconds", "accounting_date"]
-      .forEach(k => { if (nativeValues[k] !== undefined) tf[k] = nativeValues[k]; });
-    const hasNativeTime = Object.keys(tf).length > 0;
+    TIME_FIELD_NAMES.forEach(k => { if (nativeValues[k] !== undefined) tf[k] = nativeValues[k]; });
+    return Object.keys(tf).length > 0 ? {...tf, wall_time: nativeValues.spent_at || ""} : null;
+  }
+
+  function reconciledContinuePayload(check) {
+    const tf = resolveReconciledTimeForm(check);
+    const fallbackWall = tf ? (tf.wall_time || "") : (nativeValues.spent_at || "");
+    const fallbackDate = tf ? (tf.user_local_date || "") : (/^\d{4}-\d{2}-\d{2}/.exec(fallbackWall)?.[0] || "");
     return {
       funding_accounts: resolveReconciledFundingAccounts(check),
-      spent_at: hasNativeTime ? (nativeValues.spent_at || "") : "",
-      user_local_date: hasNativeTime ? (nativeValues.user_local_date || "") : "",
-      time_form: hasNativeTime ? {...tf, wall_time: nativeValues.spent_at || ""} : null,
+      spent_at: fallbackWall,
+      user_local_date: fallbackDate,
+      time_form: tf,
     };
   }
 
@@ -607,7 +672,7 @@
       blocked("这份草稿的提交编号已被另一笔记录使用，原输入仍保留。请先核对流水，或另记一笔。");
       return;
     }
-    if (checkStatus !== "matched" || !drafts.acknowledge(ack)) return;
+    if (checkStatus !== "matched" || !drafts.acknowledge(ack, undefined, serializedValues)) return;
     const {detailHref, amountLabel} = extractReconciledBannerMeta(doc, record.values.amount_major);
     const expenseId = ack?.originalTarget?.expenseId ? String(ack.originalTarget.expenseId) : "";
     const {nextValues, nextUrl} = buildReconciledNextDraft(record, check, expenseId);
@@ -658,7 +723,8 @@
       const response = await requestReconcileHtml(record, serializedValues);
       if (!response.ok || turn !== epoch) return;
       const htmlText = await response.text();
-      if (turn !== epoch || currentRef !== record.clientRef || phase !== "submitted") return;
+      const canApplyPhase = phase === "submitted" || (phase === "blocked" && hasMultilineNote(record));
+      if (turn !== epoch || currentRef !== record.clientRef || !canApplyPhase) return;
       const doc = new window.DOMParser().parseFromString(htmlText, "text/html");
       const ack = extractMatchingAck(doc, record.clientRef);
       if (ack) applyReconciledReceipt(doc, record, ack, serializedValues);
@@ -775,7 +841,9 @@
     syncNativeBlockedDraft(ref, record);
     showPhase(drafts.read(ref) || record);
     showOriginal();
-    if (phase === "submitted" && record && !isStoredConflict) void reconcileSubmittedDraft(record, turn);
+    const shouldReconcile = (phase === "submitted" && record && !isStoredConflict) ||
+      (!nativeResult && record && isStoredConflict && hasMultilineNote(record));
+    if (shouldReconcile) void reconcileSubmittedDraft(record, turn);
   }
 
   function applyAcquiredDraft(ref, mustExist, turn) {
@@ -943,11 +1011,16 @@
     const tf = payload.time_form;
     if (tf) {
       nextValues.spent_at = tf.wall_time || nextValues.spent_at;
-      ["time_precision", "calendar_revision", "user_local_date", "source_timezone", "source_utc_offset_seconds", "accounting_date"]
-        .forEach(key => { if (findControl(key) && tf[key] !== undefined) nextValues[key] = String(tf[key]); });
+      TIME_FIELD_NAMES.forEach(key => {
+        if ((findControl(key) || nextValues[key] !== undefined) && tf[key] !== undefined) nextValues[key] = String(tf[key]);
+      });
       return;
     }
-    if (payload.spent_at) nextValues.spent_at = payload.spent_at;
+    if (payload.spent_at) {
+      nextValues.spent_at = payload.spent_at;
+      if (nextValues.time_precision !== undefined) nextValues.time_precision = "instant";
+      if (nextValues.source_utc_offset_seconds !== undefined) nextValues.source_utc_offset_seconds = "";
+    }
     if (nextValues.user_local_date !== undefined && payload.user_local_date) nextValues.user_local_date = payload.user_local_date;
     if (nextValues.accounting_date !== undefined) nextValues.accounting_date = "";
   }
@@ -1092,8 +1165,32 @@
     else if (event.target === categoryOneOff) updateCategoryChoice(null);
   }
 
+  function applySpentAtInputToPrecision(raw, prec, ld, off) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      if (ld) ld.value = raw;
+      if (prec.type === "hidden") prec.value = "date_only";
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(raw)) return;
+    if (ld) ld.value = raw.slice(0, 10);
+    if (prec.value === "date_only") prec.value = "instant";
+    if (off && off.type === "hidden") off.value = "";
+  }
+
+  function handleTimeControlInput(event) {
+    if (phase !== "editing" || !event.target || omitted.has("time_precision")) return;
+    const prec = findControl("time_precision");
+    if (!prec) return;
+    if (event.target.name === "spent_at") {
+      applySpentAtInputToPrecision((event.target.value || "").trim(), prec, findControl("user_local_date"), findControl("source_utc_offset_seconds"));
+    } else if (event.target.name === "user_local_date" && event.target.value && !(findControl("spent_at")?.value || "").trim()) {
+      prec.value = "date_only";
+    }
+  }
+
   form.addEventListener("input", function (event) {
     handleCategoryInput(event);
+    handleTimeControlInput(event);
     showSummaries();
     if (!held || phase !== "editing" || selecting || selectionFailed) return;
     try {

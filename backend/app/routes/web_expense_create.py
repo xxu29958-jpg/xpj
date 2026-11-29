@@ -74,7 +74,9 @@ from app.services.currency_common import (
     supported_currency_codes,
 )
 from app.services.expense_service import (
-    create_manual_expense,
+    create_manual_expense as _service_create_manual_expense,
+)
+from app.services.expense_service import (
     list_recent_merchants,
     resolve_expense,
 )
@@ -90,6 +92,19 @@ from app.services.time_service import now_utc
 from app.tenants import AuthContext
 
 router = APIRouter(prefix="/web/expenses", tags=["web"])
+
+
+def create_manual_expense(db: Session, payload: ExpenseManualCreateRequest, auth: AuthContext):
+    return _service_create_manual_expense(db, payload, auth, allow_legacy_web_crlf_note=True)
+
+
+def _fresh_manual_time_form_if_available(db: Session, selected_id: str) -> dict[str, object] | None:
+    rule = current_calendar(db, ledger_id=selected_id)
+    if rule is None:
+        return None
+    vals = time_form_values(SimpleNamespace(expense_time=now_utc().replace(microsecond=0)), rule)
+    vals["accounting_date"] = ""
+    return time_form_projection(vals)
 
 
 def _reconstruct_saved_manual_payload(
@@ -319,6 +334,7 @@ def _render_manual_expense_result(
                 checked_values=draft_values or "",
                 request_fingerprint=stored_fp,
                 funding_accounts=funding_options(db, auth) if not return_to_draft else None,
+                time_form=_fresh_manual_time_form_if_available(db, selected_id) if not return_to_draft else None,
             )
             if receipt
             else None
@@ -404,14 +420,19 @@ def _manual_expense_context(
     )
     home = context["home_currency_code"]
     current_values = values or {}
+    fresh_time_values = time_form_values(
+        SimpleNamespace(expense_time=now_utc().replace(microsecond=0)),
+        current_calendar(db, ledger_id=selected_id),
+    )
+    fresh_time_values["accounting_date"] = ""
+    fresh_time_form = time_form_projection(fresh_time_values)
+    context["fresh_time_form"] = fresh_time_form
     if draft_result:
         time_values = submitted_time_form_values(current_values, wall_time_field="spent_at")
+        context["time_form"] = time_form_projection(time_values) if time_values is not None else None
     else:
-        time_values = time_form_values(SimpleNamespace(expense_time=now_utc().replace(microsecond=0)),
-            current_calendar(db, ledger_id=selected_id))
-        # A new instant has no user-selected accounting-date override.
-        time_values["accounting_date"] = ""
-    context["time_form"] = time_form_projection(time_values) if time_values is not None else None
+        time_values = fresh_time_values
+        context["time_form"] = fresh_time_form
     origin = (return_context or ExpenseReturnContext()).as_kwargs()
     return_fields = edit_context_params(**origin)
     for name in (
