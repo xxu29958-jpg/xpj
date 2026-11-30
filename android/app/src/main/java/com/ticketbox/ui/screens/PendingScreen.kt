@@ -85,6 +85,7 @@ import com.ticketbox.ui.screens.pending.PendingTop
 import com.ticketbox.ui.screens.pending.PendingTopState
 import com.ticketbox.ui.screens.settings.SettingsEntryRow
 import com.ticketbox.ui.screens.pending.applyNeedsReviewFilter
+import com.ticketbox.ui.screens.pending.scopedQueueIdsForFilter
 import com.ticketbox.domain.model.PendingPrimaryReviewAction
 import com.ticketbox.domain.model.pendingPrimaryReviewAction
 import com.ticketbox.domain.model.pendingMerchantPresentation
@@ -170,6 +171,10 @@ fun PendingScreen(
         onOpenBulkConfirm = reviewActions.queue.onOpenBulkConfirm,
     )
 
+    val openFilteredExpense: (Expense) -> Unit = { expense ->
+        itemActions.onEditScoped(expense, scopedQueueIdsForFilter(filteredItems, needsReviewFilter))
+    }
+
     fun resolvePrimaryAction(expense: Expense) {
         if (readOnly && expense.duplicateStatus == DuplicateStatusValues.SUSPECTED) {
             reviewActions.duplicate.onOpenDuplicate(expense)
@@ -181,7 +186,7 @@ fun PendingScreen(
             PendingPrimaryReviewAction.QuickCategory -> reviewActions.quickFix.onQuickCategory(expense)
             PendingPrimaryReviewAction.QuickMerchant -> reviewActions.quickFix.onQuickMerchant(expense)
             // 待汇率行不可确认（服务端 409），主操作落到编辑页查看/处理汇率上下文。
-            PendingPrimaryReviewAction.FxPending -> itemActions.onEdit(expense)
+            PendingPrimaryReviewAction.FxPending -> openFilteredExpense(expense)
             PendingPrimaryReviewAction.Confirm -> {
                 haptics.confirm()
                 itemActions.onConfirm(expense)
@@ -195,7 +200,7 @@ fun PendingScreen(
     val onStartReview: (() -> Unit)? = if (readOnly || state.bulkConfirm.running || reviewTarget == null) null else {
         {
             if (pendingPrimaryReviewAction(reviewTarget) == PendingPrimaryReviewAction.Confirm) {
-                itemActions.onEdit(reviewTarget)
+                openFilteredExpense(reviewTarget)
             } else resolvePrimaryAction(reviewTarget)
         }
     }
@@ -482,7 +487,7 @@ fun PendingScreen(
                         ),
                         actions = PendingExpenseReviewActions(
                             canMutate = canMutate,
-                            onEdit = { itemActions.onEdit(expense) },
+                            onEdit = { openFilteredExpense(expense) },
                             onPrimaryAction = { resolvePrimaryAction(expense) },
                             onReject = {
                                 haptics.reject()

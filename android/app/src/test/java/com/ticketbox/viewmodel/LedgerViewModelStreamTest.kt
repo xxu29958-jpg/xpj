@@ -260,10 +260,7 @@ private class StreamLedgerActions(
     override suspend fun exportConfirmedCsv(month: String?, category: String?, tag: String?): Result<CsvExport> =
         Result.success(CsvExport("ledger.csv", ByteArray(0)))
 
-    override suspend fun createManualExpense(
-        draft: ExpenseDraft,
-        expectedBinding: com.ticketbox.data.repository.LogicalSessionBinding?,
-    ): Result<Expense> =
+    override suspend fun createManualExpense(draft: ExpenseDraft): Result<Expense> =
         Result.failure(UnsupportedOperationException("manual create not used in stream tests"))
 
     override suspend fun applyConfirmedBatch(

@@ -485,14 +485,8 @@ class OutboxRepository private constructor(
         ACTIVE_STATUS_VALUES + listOf(PendingMutationStatus.Done.wireValue, PendingMutationStatus.Abandoned.wireValue),
     )
 
-    internal suspend fun activeForTarget(
-        boundRequest: BoundLedgerRequest,
-        targetId: String,
-        includeCompleted: Boolean = false,
-    ): List<OutboxRow> = withActiveBinding(boundRequest) { current ->
-        val statuses = if (includeCompleted) ACTIVE_STATUS_VALUES + PendingMutationStatus.Done.wireValue else ACTIVE_STATUS_VALUES
-        activeForTarget(current, targetId, statuses)
-    }
+    internal suspend fun activeForTarget(boundRequest: BoundLedgerRequest, targetId: String): List<OutboxRow> =
+        withActiveBinding(boundRequest) { current -> activeForTarget(current, targetId) }
 
     private suspend fun activeForTarget(
         binding: OutboxBinding,

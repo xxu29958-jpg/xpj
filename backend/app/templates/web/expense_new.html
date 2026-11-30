@@ -26,15 +26,12 @@
   <div class="product-feedback product-feedback--danger" role="alert" data-manual-error{% if not form_error %} hidden{% endif %}>{{ form_error or '' }}</div>
   <div class="product-feedback product-feedback--success" role="status" data-manual-saved-banner hidden>
     <span data-manual-saved-text></span>
-    <a class="product-state-action" data-manual-saved-link href="#">查看上一笔</a>
+    <a class="product-state-action" data-manual-saved-link href="#" hidden>查看上一笔</a>
   </div>
   {% if manual_review_href %}<p><a class="product-state-action" href="{{ manual_review_href }}">核对这笔已有账单</a></p>{% endif %}
   <form class="manual-expense-form" method="post" action="/web/expenses/new" aria-label="手动记账表单"
         data-manual-draft-scope="{{ manual_draft_scope | tojson | forceescape }}"
-        data-manual-draft-result="{{ manual_draft_result }}"
-        data-manual-draft-error-code="{{ manual_draft_error_code | default('') }}"{% if fresh_time_form is defined and fresh_time_form %}
-        data-manual-fresh-time="{{ fresh_time_form | tojson | forceescape }}"{% endif %}{% if clean_initial_defaults is defined and clean_initial_defaults %}
-        data-manual-initial-values="{{ clean_initial_defaults | tojson | forceescape }}"{% endif %}>
+        data-manual-draft-result="{{ manual_draft_result }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="ledger_id" value="{{ form_ledger_id }}">
     <input type="hidden" name="expected_device_public_id" value="{{ form_device_public_id }}">
@@ -81,23 +78,17 @@
         </datalist>
         {{ category_choices('manual-expense-category', category_options, values.category or '其他') }}
         <input type="hidden" name="category_choice" value="{{ values.category_choice or '' }}">
-        <input type="hidden" name="category_manual" value="{{ values.category_manual or ('1' if values.category_choice == 'manual' else '') }}">
-        <input type="hidden" name="category_initial" value="{{ values.category_initial or values.category or '其他' }}">
-        <input type="hidden" name="category_one_off_present" value="1">
-        <label><input type="checkbox" name="category_one_off" value="1" data-category-one-off {% if values.category_choice == 'one_off' %}checked{% endif %}> 此分类只用于这笔</label>
+        <label><input type="checkbox" data-category-one-off {% if values.category_choice == 'one_off' %}checked{% endif %}> 此分类只用于这笔</label>
       </div>
       <details class="manual-expense-options product-options" open data-manual-time data-start-expanded="{{ 'true' if form_error else 'false' }}">
       <summary>发生时间 <span data-manual-date-value>{{ spent_at }}</span></summary>
       {% if time_form %}
       {% with time_prefix='manual-expense', time_name='spent_at', time_disabled=false %}{% include '_accounting_time_fields.html' %}{% endwith %}
       {% else %}
-      <div class="product-field" data-manual-legacy-time>
+      <div class="product-field">
         <label for="manual-expense-spent-at">发生时间</label>
         <input id="manual-expense-spent-at" class="product-input" name="spent_at" type="datetime-local" value="{{ spent_at }}" required>
       </div>
-      {% if fresh_time_form is defined and fresh_time_form %}
-      <template data-manual-modern-time-template>{% with time_form=fresh_time_form, time_prefix='manual-expense', time_name='spent_at', time_disabled=false %}{% include '_accounting_time_fields.html' %}{% endwith %}</template>
-      {% endif %}
       {% endif %}
       </details>
       <details class="manual-expense-options product-options" open data-manual-options data-start-expanded="{{ 'true' if form_error else 'false' }}">
@@ -108,10 +99,10 @@
       </div>
       </details>
       <details class="manual-expense-options product-options" open>
-        <summary>付款来源 <span>可选，支持分开付款</span></summary>
-        <div data-funding-editor data-accounts="{{ funding_accounts|tojson|forceescape }}"{% if carried_funding_account %} data-carried-account="{{ carried_funding_account }}"{% endif %}>
+        <summary>付款来源 <span data-funding-summary>{% if carried_account_summary %}已沿用：{{ carried_account_summary }}{% else %}可选，支持分开付款{% endif %}</span></summary>
+        <div data-funding-editor data-accounts="{{ funding_accounts|tojson|forceescape }}">
           <input type="hidden" name="funding_json" value="{{ values.funding_json or '[]' }}">
-          <div data-funding-rows></div><button class="product-button product-button--quiet" type="button" data-funding-add>选择付款账户</button>
+          <div data-funding-rows>{% if carried_account_summary %}<label data-carried-funding-clear><input type="checkbox" name="clear_carried_funding" value="1"> 本笔不沿用此付款账户</label>{% endif %}</div><button class="product-button product-button--quiet" type="button" data-funding-add>选择付款账户</button>
           <p class="hint">现金、余额或银行卡会扣款；信用账户会增加欠款。未选择时只记消费，付款来源待补。</p>
           <a href="/web/funds?ledger_id={{ selected_ledger_id|urlencode }}&task=create" target="_blank" rel="noopener">添加资金账户</a>
         </div>
@@ -134,9 +125,10 @@
     </fieldset>
 
     <a class="product-button product-button--quiet" data-manual-result hidden>查看保存结果 <span aria-hidden="true">→</span></a>
+    {% set _submit_blocked = manual_draft_result in ('blocked', 'conflict') %}
     <div class="product-page-actions">
-      <button class="product-button product-button--primary" type="submit" data-manual-submit{% if manual_draft_result == 'blocked' %} disabled{% endif %}>记下这笔支出</button>
-      <button class="product-button" type="submit" name="after_save" value="continue" data-manual-submit-continue data-manual-next-entry{% if manual_draft_result == 'blocked' %} disabled{% endif %}>记下，再记一笔</button>
+      <button class="product-button product-button--primary" type="submit" data-manual-submit{% if _submit_blocked %} disabled{% endif %}>记下这笔支出</button>
+      <button class="product-button" type="submit" name="after_save" value="continue" data-manual-submit-continue data-manual-next-entry{% if _submit_blocked %} disabled{% endif %}>记下，再记一笔</button>
     </div>
     <noscript><p class="manual-draft-status">此浏览器未开启草稿保留，离开前请先完成记账或复制输入。</p></noscript>
   </form>

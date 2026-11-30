@@ -97,10 +97,11 @@ def read_manual_creation_receipt_and_fingerprint(
     ))
     if row is None:
         return None, None
+    fingerprint = row.request_fingerprint or None
     try:
-        return _manual_receipt(row), (row.request_fingerprint or None)
+        return _manual_receipt(row), fingerprint
     except AppError:
-        return None, None
+        return None, fingerprint
 
 
 def read_manual_creation_receipt(

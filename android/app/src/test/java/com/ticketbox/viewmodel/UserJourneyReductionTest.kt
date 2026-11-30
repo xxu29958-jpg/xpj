@@ -9,22 +9,24 @@ import com.ticketbox.data.repository.FakeExpenseDao
 import com.ticketbox.data.repository.UploadBatchRequest
 import com.ticketbox.data.repository.confirmedExpenseDtoFixture
 import com.ticketbox.data.repository.fundingInputAdapter
+import com.ticketbox.data.repository.readExpenseFunding
 import com.ticketbox.data.repository.toEntity
 import com.ticketbox.domain.model.CurrencyCode
+import com.ticketbox.domain.model.DEFAULT_EXPENSE_CATEGORIES
 import com.ticketbox.domain.model.ExpenseDraft
 import com.ticketbox.domain.model.FinancialAccount
 import com.ticketbox.domain.model.PendingEnrichmentOutcome
 import com.ticketbox.domain.model.PendingEnrichmentTask
+import com.ticketbox.presentation.parseMinorAmount
 import com.ticketbox.ui.navigation.*
 import com.ticketbox.ui.screens.*
 import com.ticketbox.ui.screens.pending.PendingUploadSelectionUiState
 import com.ticketbox.ui.screens.pending.captureReviewTarget
+import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
-import java.io.File
-import java.time.ZoneOffset
 import kotlin.test.*
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -101,6 +103,10 @@ internal class UserJourneyReductionTest : PendingViewModelReviewTestBase() {
         base.expect(actions = 18, waits = 6, decisions = 3, repeats = 4)
         val cand = runManualThreeEntriesTrace(continuous = true, withFunding = true)
         cand.expect(actions = 14, waits = 4, decisions = 3, repeats = 2)
+        val onlineWallet = FinancialAccount("cash", "钱包", "book", 1, "cash", "CNY", "shared", null, null, 8, false, null, 0, "2026-01-01", "manual", null, true)
+        val onlineFunding = fundingInputAdapter.toJson(listOf(ExpenseFundingInput("p1", "cash", 7, "钱包", "CNY", "CNY", "12", "12", false)))
+        val carriedOnline = continuedSingleFundingJson(false, CurrencyCode.CNY, onlineFunding, listOf(onlineWallet))
+        assertEquals(8L, fundingInputAdapter.fromJson(carriedOnline)?.single()?.accountVersion)
         JourneyTelemetryRecorder.record("J3_manual_3_same_merchant_with_outbox_funding", base, cand)
     }
 
@@ -215,48 +221,55 @@ internal class UserJourneyReductionTest : PendingViewModelReviewTestBase() {
         val wallet = FinancialAccount("cash", "钱包", "book", 1, "cash", "CNY", "shared", null, null, 7, false, null, 0, "2026-01-01", "manual", null, true)
         val repo = FakeLedgerActions(listOf(expense(10, merchant = "茶馆", category = "餐饮")), manualCreate = ManualCreateBehavior(pendingSync = true))
         val vm = LedgerViewModel(repo, CapabilityDebtActions()); advanceUntilIdle()
-        var session = LedgerManualEntrySession("owner/device/book")
+        var seed = ContinuedManualSeed()
+        var homeCurrency: CurrencyCode? = null
         var preparations = 0
-        if (continuous) trace.act("open manual sheet", blockingWait = true) { session.prepared(vm.prepareManualEntry().also { preparations++ }) }
-        val refs = mutableSetOf<String>()
+        if (continuous) trace.act("open manual sheet", blockingWait = true) { homeCurrency = vm.prepareManualEntry().also { preparations++ } }
         for (amount in listOf("12", "15", "19")) {
             if (!continuous) {
-                session = LedgerManualEntrySession("owner/device/book")
-                trace.act("open manual sheet", blockingWait = true) { session.prepared(vm.prepareManualEntry().also { preparations++ }) }
+                seed = ContinuedManualSeed()
+                trace.act("open manual sheet", blockingWait = true) { homeCurrency = vm.prepareManualEntry().also { preparations++ } }
             }
-            val editor = assertNotNull(session.editor)
-            trace.act("amount") { editor.edit { copy(amountText = amount) } }
-            if (editor.value.merchant.isEmpty()) trace.act("pick recent merchant", input = "merchant/category") {
-                editor.pickRecent(vm.uiState.value.recentMerchants.single { it.merchant == "茶馆" })
+            val currency = seed.currency ?: assertNotNull(homeCurrency)
+            var draftUi = ManualExpenseSheetDraft("", currency, seed.merchant, seed.category, "", "2026-11-28T04:00:00Z", fundingJson = seed.fundingJson)
+            trace.act("amount") { draftUi = draftUi.copy(amountText = amount) }
+            if (draftUi.merchant.isEmpty()) trace.act("pick recent merchant", input = "merchant/category") {
+                val recent = vm.uiState.value.recentMerchants.single { it.merchant == "茶馆" }
+                draftUi = draftUi.copy(merchant = recent.merchant, category = recent.category)
             }
             if (withFunding) {
-                assertEquals("[]", editor.value.fundingJson)
+                assertEquals("[]", draftUi.fundingJson)
                 trace.act("open funding picker") {}
                 trace.act("select wallet", input = "funding_wallet") {
                     val row = ExpenseFundingInput("part-$amount", wallet.publicId, wallet.rowVersion, wallet.name, "CNY", "CNY", amount, amount, false)
-                    editor.edit { copy(fundingJson = fundingInputAdapter.toJson(listOf(row))) }
+                    draftUi = draftUi.copy(fundingJson = fundingInputAdapter.toJson(listOf(row)))
                 }
             }
-            val form = editor.value
-            assertTrue(refs.add(form.clientRef))
-            val time = ExpenseTimeForm.initial(form.expenseTime, null, null, ZoneOffset.UTC)
-            trace.act("save", decision = true, blockingWait = true) {
-                val outgoing = session.beginSubmit(form.submission(CurrencyCode.CNY, time, "invalid", null).getOrThrow(), continuous && amount != "19")
-                vm.createManualExpense(outgoing)
-                advanceUntilIdle()
-            }
+            val outgoing = buildManualOutgoingDraft(draftUi, homeCurrency)
+            trace.act("save", decision = true, blockingWait = true) { vm.createManualExpense(outgoing); advanceUntilIdle() }
             val receipt = assertNotNull(vm.uiState.value.manualCreateResult)
             assertTrue(receipt.pendingSync)
-            val nextFunding = resolveContinuedFunding(session.continueRequested, receipt.pendingSync, form, listOf(wallet.copy(rowVersion = 8)))
-            if (continuous && withFunding && amount != "19") assertEquals("[]", nextFunding)
-            assertTrue(session.accepted(receipt, nextFunding))
+            if (continuous && amount != "19") {
+                seed = nextContinuedManualSeed(seed.seq, receipt, draftUi, listOf(wallet.copy(rowVersion = 8)))
+                if (withFunding) assertEquals("[]", seed.fundingJson)
+            }
             vm.manualCreateSettled()
         }
-        assertNull(session.editor)
         assertEquals(3, repo.manualCreateCallCount)
         assertEquals(if (continuous) 1 else 3, preparations)
         return trace
     }
+}
+
+private fun buildManualOutgoingDraft(draftUi: ManualExpenseSheetDraft, homeCurrency: CurrencyCode?): ExpenseDraft {
+    val minor = assertNotNull(parseMinorAmount(draftUi.amountText, draftUi.currency))
+    return ExpenseDraft(
+        funding = readExpenseFunding(draftUi.fundingJson, draftUi.currency, minor),
+        amountCents = null, originalCurrencyCode = draftUi.currency, originalAmountMinor = minor,
+        merchant = draftUi.merchant.ifBlank { null }, category = draftUi.category, note = draftUi.note,
+        expenseTime = draftUi.expenseTime, tags = null, valueScore = null, regretScore = null,
+        ledgerHomeCurrency = homeCurrency,
+    )
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

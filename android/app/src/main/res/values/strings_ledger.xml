@@ -24,7 +24,7 @@
     <string name="ledger_manual_pick_time_button">选时间</string>
     <string name="ledger_manual_now_button">现在</string>
     <string name="ledger_manual_saving_button">保存中</string>
-    <string name="ledger_manual_save_button">保存</string>
+    <string name="ledger_manual_save_button">记入账本</string>
     <string name="ledger_manual_recent_label">最近</string>
 
     <!-- 流水分类筛选 -->

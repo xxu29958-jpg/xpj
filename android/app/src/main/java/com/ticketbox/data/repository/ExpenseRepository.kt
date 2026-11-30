@@ -27,10 +27,10 @@ import com.ticketbox.domain.model.MonthlyStats
 import com.ticketbox.domain.model.ProtectedImage
 import com.ticketbox.domain.model.RepaymentDraft
 import com.ticketbox.domain.model.ServerSettings
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * Compatibility facade for the existing Android repository entrypoint.
@@ -90,7 +90,7 @@ class ExpenseRepository internal constructor(
     private val pendingRepository = ExpensePendingRepository(core)
     private val factInputs = pendingRepository.originalInputs
     override val originalInputs: ExpenseFactInputActions get() = factInputs
-    private val ledgerRepository = ExpenseLedgerRepositoryActions(core, manualCreation)
+    private val ledgerRepository = ExpenseLedgerRepositoryActions(core)
     private val statsRepository = ExpenseStatsRepositoryActions(core, ledgerRepository)
     private val searchRepository = ExpenseSearchRepositoryActions(core, pendingRepository, binding.settingsStore)
     private val detailRepository = ExpenseDetailRepository(core)
@@ -327,10 +327,8 @@ class ExpenseRepository internal constructor(
     override suspend fun fetchSplitMembers(): Result<List<FamilyMember>> =
         detailRepository.fetchSplitMembers()
 
-    override suspend fun createManualExpense(
-        draft: ExpenseDraft,
-        expectedBinding: LogicalSessionBinding?,
-    ): Result<Expense> = ledgerRepository.createManualExpense(draft, expectedBinding)
+    override suspend fun createManualExpense(draft: ExpenseDraft): Result<Expense> =
+        ledgerRepository.createManualExpense(draft)
 
     override suspend fun applyConfirmedBatch(
         expenses: List<Expense>,
@@ -350,12 +348,11 @@ class ExpenseRepository internal constructor(
     ): Flow<Long?> =
         observeLedgerAccess().flatMapLatest { access ->
             if (access?.binding == binding) {
-                val filterByBatch = scopedBatchIds.isNotEmpty()
                 core.expenseDao.observeNextPendingId(
                     binding.ledgerId,
                     confirmedId,
-                    filterByBatch = filterByBatch,
-                    batchIds = scopedBatchIds.ifEmpty { listOf(-1L) },
+                    filterByBatch = scopedBatchIds.isNotEmpty(),
+                    batchIds = scopedBatchIds,
                 )
             } else flowOf(null)
         }

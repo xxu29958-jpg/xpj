@@ -1,8 +1,8 @@
 package com.ticketbox.data.local
 
 import androidx.datastore.core.okio.OkioStorage
-import androidx.datastore.preferences.core.PreferencesSerializer
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.PreferencesSerializer
 import okio.FileSystem
 import okio.Path.Companion.toOkioPath
 import com.ticketbox.domain.model.BackgroundSettings

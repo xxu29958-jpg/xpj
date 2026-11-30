@@ -109,6 +109,9 @@ internal fun applyNeedsReviewFilter(items: List<Expense>, filter: NeedsReviewFil
     }
 }
 
+internal fun scopedQueueIdsForFilter(filteredItems: List<Expense>, filter: NeedsReviewFilter): List<Long> =
+    if (filter == NeedsReviewFilter.All) emptyList() else filteredItems.map(Expense::id)
+
 @Composable
 internal fun NeedsReviewFilterBar(
     state: NeedsReviewFilterBarState,

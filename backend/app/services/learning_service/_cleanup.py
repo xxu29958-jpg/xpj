@@ -34,12 +34,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, case, cast, func, or_, select
+from sqlalchemy import case, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.models import AlgorithmDecision, Expense, LedgerLearningEvent, OcrFact
+from app.models import AlgorithmDecision, LedgerLearningEvent, OcrFact
 from app.services.time_service import ensure_utc, now_utc
 
 _DEFAULT_BATCH = 500
@@ -157,8 +157,7 @@ def cleanup_expired_learning_events(
     stmt = (
         select(LedgerLearningEvent)
         .where(LedgerLearningEvent.retention_days > 0)
-        .where(_prunable_learning_event())
-        .order_by(LedgerLearningEvent.created_at.asc(), LedgerLearningEvent.id.asc())
+        .order_by(LedgerLearningEvent.created_at.asc())
         .limit(_clamp_batch(batch_size))
     )
     if tenant_id is not None:
@@ -213,71 +212,12 @@ def cleanup_expired_ocr_facts(
     return len(expired)
 
 
-def _jsonb_after_payload(col) -> ColumnElement:
-    return cast(
-        case((func.pg_input_is_valid(col, "jsonb"), col), else_="{}"),
-        JSONB,
-    )
-
-
-def _prunable_learning_event() -> ColumnElement[bool]:
-    """Keep active one-off category choices and tombstones over older one-off rows."""
-    payload = _jsonb_after_payload(LedgerLearningEvent.after_payload)
-    later, prior = aliased(LedgerLearningEvent), aliased(LedgerLearningEvent)
-    prior_payload = _jsonb_after_payload(prior.after_payload)
-    expense_exists = (
-        select(Expense.id)
-        .where(
-            Expense.tenant_id == LedgerLearningEvent.tenant_id,
-            Expense.id == LedgerLearningEvent.subject_id,
-        )
-        .correlate(LedgerLearningEvent)
-        .exists()
-    )
-    has_later_choice = (
-        select(later.id)
-        .where(
-            later.tenant_id == LedgerLearningEvent.tenant_id,
-            later.subject_kind == "expense",
-            later.subject_id == LedgerLearningEvent.subject_id,
-            func.coalesce(later.signal_type, "") == "category_suggestion",
-            func.coalesce(later.event_type, "") != "withdraw",
-            later.id > LedgerLearningEvent.id,
-        )
-        .correlate(LedgerLearningEvent)
-        .exists()
-    )
-    has_prior_one_off = (
-        select(prior.id)
-        .where(
-            prior.tenant_id == LedgerLearningEvent.tenant_id,
-            prior.subject_kind == "expense",
-            prior.subject_id == LedgerLearningEvent.subject_id,
-            func.coalesce(prior.signal_type, "") == "category_suggestion",
-            func.coalesce(prior.event_type, "") != "withdraw",
-            prior.id < LedgerLearningEvent.id,
-            func.coalesce(prior_payload["_category_intent"].astext, "") == "one_off",
-        )
-        .correlate(LedgerLearningEvent)
-        .exists()
-    )
-    protected = and_(
-        LedgerLearningEvent.subject_kind == "expense",
-        func.coalesce(LedgerLearningEvent.signal_type, "") == "category_suggestion",
-        func.coalesce(LedgerLearningEvent.event_type, "") != "withdraw",
-        expense_exists,
-        ~has_later_choice,
-        or_(
-            func.coalesce(payload["_category_intent"].astext, "") == "one_off",
-            has_prior_one_off,
-        ),
-    )
-    return protected.is_not(True)
-
-
 def _unreferenced_ocr_fact() -> ColumnElement[bool]:
     """Keep referenced evidence and its current successor, never revive old feedback."""
-    payload = _jsonb_after_payload(LedgerLearningEvent.after_payload)
+    payload = cast(case(
+        (func.pg_input_is_valid(LedgerLearningEvent.after_payload, "jsonb"), LedgerLearningEvent.after_payload),
+        else_="{}",
+    ), JSONB)
     referenced, newest = aliased(OcrFact), aliased(OcrFact)
     current_id = select(newest.id).where(
         newest.tenant_id == OcrFact.tenant_id, newest.expense_id == OcrFact.expense_id,

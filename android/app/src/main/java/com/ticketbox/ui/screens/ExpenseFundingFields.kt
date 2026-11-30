@@ -36,8 +36,7 @@ internal val LocalFundsRepository = compositionLocalOf<FundsRepository?> { null 
 
 private val fundingAdapter = fundingInputAdapter
 
-internal data class ExpenseFundingAmount(val currency: CurrencyCode, val totalMinor: Long? = null,
-    val onAccounts: ((List<FinancialAccount>) -> Unit)? = null) {
+internal data class ExpenseFundingAmount(val currency: CurrencyCode, val totalMinor: Long? = null) {
     fun simpleAmount(row: ExpenseFundingInput, count: Int, refund: Boolean): String? {
         val total = totalMinor?.takeIf { it > 0 } ?: return null
         if (count != 1 || refund || row.accountCurrency != currency.storageKey || row.expenseCurrency != currency.storageKey) return null
@@ -55,7 +54,6 @@ internal fun ExpenseFundingFields(json: String, amount: ExpenseFundingAmount, en
     var attempt by remember { mutableStateOf(0) }
     val options by rememberFundingAccounts(repository, refund, attempt)
     val accounts = options.accounts
-    androidx.compose.runtime.SideEffect { amount.onAccounts?.invoke(accounts) }
     val parsed = remember(json) { runCatching { requireNotNull(fundingAdapter.fromJson(json)) } }
     val parts = parsed.getOrDefault(emptyList())
     val editable = enabled && parsed.isSuccess

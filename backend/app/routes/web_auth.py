@@ -16,6 +16,7 @@ Android app tokens must never be accepted from ``__Host-session`` cookies.
 
 from __future__ import annotations
 
+import contextlib
 import secrets
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -144,6 +145,12 @@ def _resolve_local_claim_generation(cookie_gen: int | None, form_gen: str) -> in
     return parsed_form if cookie_gen == parsed_form else None
 
 
+def _live_claim_generation(db: Session) -> int | None:
+    with contextlib.suppress(AppError):
+        return preview_installation_web_identity(db).claim_generation
+    return None
+
+
 def read_session_token(request: Request) -> str | None:
     raw = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
     return raw or None
@@ -213,7 +220,8 @@ def local_web_identity_submit(
     resolved_gen = _resolve_local_claim_generation(attempt[2], expected_claim_generation)
     if resolved_gen is None:
         redirect = _redirect_local(next=next, error="local_identity_target_changed", ledger_id=ledger_id)
-        _clear_pairing_attempt_cookie(redirect)
+        if _live_claim_generation(db) is None:
+            _clear_pairing_attempt_cookie(redirect)
         return redirect
     try:
         result = connect_installation_web_identity(
@@ -234,7 +242,9 @@ def local_web_identity_submit(
             "pairing_attempt_expired",
             "pairing_attempt_closed",
         }:
-            _clear_pairing_attempt_cookie(redirect)
+            live_gen = _live_claim_generation(db)
+            if live_gen is None or resolved_gen == live_gen:
+                _clear_pairing_attempt_cookie(redirect)
         return redirect
     redirect = RedirectResponse(url=_safe_next_url(next) or "/web", status_code=303)
     set_session_cookie(redirect, result.session_token)

@@ -4,17 +4,17 @@
 {% extends "base.html" %}
 {% block title %}保存结果 — 小票夹{% endblock %}
 {% block content %}
-{% set _view_state = receipt_view_state|default('conflict' if receipt_conflict|default(false) else 'matched') %}
-{% set _not_proven_saved = (_view_state != 'matched') %}
+{% set _conflict = receipt_conflict|default(false) %}
 <section class="expense-confirmation" data-manual-result-surface>
   {% if receipt %}
   <div class="expense-confirmation-heading" role="status">
-    <span class="expense-confirmation-mark" data-manual-result-mark{% if _not_proven_saved %} hidden{% endif %}><svg width="36" height="36" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#check"/></svg></span>
-    <h1 data-manual-result-heading>{{ '这份草稿与已保存回执不一致，尚未保存' if _view_state == 'conflict' else ('当前草稿尚未核实保存结果' if _view_state == 'unproven' else '这笔记录，已保存') }}</h1>
+    <span class="expense-confirmation-mark"{% if _conflict %} hidden{% endif %}><svg width="36" height="36" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#check"/></svg></span>
+    <h1 data-manual-result-heading>{{ '这份草稿与已保存回执不一致，尚未保存' if _conflict else '这笔记录，已保存' }}</h1>
     <p>{{ receipt.merchant or '未填写商家' }} · {{ selected_ledger_name }}</p>
   </div>
-  <p data-manual-result-conflict-notice role="status" class="product-feedback product-feedback--warning"{% if not _not_proven_saved %} hidden{% endif %}>{{ '当前浏览器草稿尚未完成与首次回执的核对，原输入仍保留在此浏览器。请重试核实，或返回原稿继续处理。' if _view_state == 'unproven' else '当前浏览器草稿与该提交编号首次保存的命令不一致，原输入仍保留在此浏览器。请返回原稿核对，或另记一笔。' }}</p>
-  <p data-manual-result-receipt-caption{% if not _not_proven_saved %} hidden{% endif %}>以下为该编号首次保存的回执（仅供对照）：</p>
+  {% if _conflict %}
+  <p role="status" class="product-feedback product-feedback--warning">当前浏览器草稿与该提交编号首次保存的命令不一致，原输入仍保留在此浏览器。请返回原稿核对，或另记一笔。</p>
+  {% endif %}
   <div class="product-surface">
     <p>{{ '创建时已入账' if receipt.status == 'confirmed' else '创建时待核对，尚未入账' }}</p>
     {% if receipt_amount is not none %}
@@ -26,19 +26,18 @@
   </div>
   <p>这里保留首次创建时的结果。后续修改请在当前账单中查看。</p>
   {% else %}
-  <h1>还未核实保存结果</h1>
+  <h1 data-manual-result-heading>还未核实保存结果</h1>
   <p class="product-feedback product-feedback--warning" role="status">没有读到首次创建回执，不能据此判断没有保存。原稿仍保留，请返回继续核实。</p>
   {% endif %}
   {% if manual_detail_href %}
-  <a class="product-entry" data-manual-result-detail href="{{ manual_detail_href }}">
+  <a class="product-entry" href="{{ manual_detail_href }}">
     <span class="product-entry-icon"><svg width="24" height="24" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#receipt-text"/></svg></span>
     <span class="product-entry-copy"><strong>查看当前账单</strong><span>查看最新内容、状态与原件</span></span>
     <svg width="20" height="20" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#chevron-right"/></svg>
   </a>
   {% endif %}
   <div class="expense-confirmation-actions">
-    <a data-manual-result-primary-action class="product-button product-button--primary" href="{{ task_return_href }}">{{ '返回原稿' if (not receipt or _not_proven_saved) else '完成并返回' }}</a>
-    {% if receipt %}<a data-manual-result-retry class="product-button product-button--quiet" href="{{ manual_result_retry_href|default('') }}"{% if _view_state != 'unproven' %} hidden{% endif %}>重试核实</a>{% endif %}
+    <a data-manual-result-primary-action class="product-button product-button--primary" href="{{ task_return_href }}">{{ '返回原稿' if (not receipt or _conflict) else '完成并返回' }}</a>
   </div>
 </section>
 {% endblock %}

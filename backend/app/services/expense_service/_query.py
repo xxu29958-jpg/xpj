@@ -6,11 +6,11 @@ from collections import defaultdict
 from collections.abc import Mapping
 from datetime import date, datetime
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.ledger_scope import ledger_scoped_select
-from app.models import Expense, ExpenseOffsetFact, LedgerLearningEvent
+from app.models import Expense, ExpenseOffsetFact
 from app.schemas import (
     ConfirmedExpenseStreamItem,
     ConfirmedOffsetStreamProjection,
@@ -24,10 +24,7 @@ from app.services.expense_query import (  # noqa: F401 — re-exported
     resolve_expense,
     resolve_expense_for_mutation,
 )
-from app.services.expense_response_service import (
-    expenses_to_responses,
-    parse_one_off_category,
-)
+from app.services.expense_response_service import expenses_to_responses
 from app.services.expense_search_query import matches_expense_search
 from app.services.spending_contract_service import (
     confirmed_stream_query,
@@ -119,15 +116,16 @@ def list_pending(db: Session, tenant_id: str) -> list[Expense]:
     )
 
 
-def _recent_merchant_snapshot_rows(
-    db: Session, tenant_id: str, limit: int
-) -> list[tuple[str, str | None, str | None]]:
+def list_recent_merchants(db: Session, tenant_id: str, *, limit: int = 8) -> list[dict[str, str]]:
+    if limit <= 0:
+        return []
     merchant_expr = func.trim(Expense.merchant)
     ts_expr = func.coalesce(Expense.expense_time, Expense.confirmed_at, Expense.created_at)
-    ranked_merchants = (
+    ranked = (
         ledger_scoped_select(Expense, tenant_id)
         .with_only_columns(
             merchant_expr.label("merchant"),
+            Expense.category.label("category"),
             ts_expr.label("sort_ts"),
             Expense.id.label("sort_id"),
             func.row_number()
@@ -137,90 +135,15 @@ def _recent_merchant_snapshot_rows(
         .where(Expense.status == "confirmed", Expense.merchant.is_not(None), merchant_expr != "")
         .subquery()
     )
-    top_merchants = (
-        select(
-            ranked_merchants.c.merchant,
-            func.row_number()
-            .over(order_by=(ranked_merchants.c.sort_ts.desc(), ranked_merchants.c.sort_id.desc()))
-            .label("m_rank"),
-        )
-        .where(ranked_merchants.c.rn == 1)
-        .order_by(ranked_merchants.c.sort_ts.desc(), ranked_merchants.c.sort_id.desc())
+    rows = db.execute(
+        select(ranked.c.merchant, ranked.c.category)
+        .where(ranked.c.rn == 1)
+        .order_by(ranked.c.sort_ts.desc(), ranked.c.sort_id.desc())
         .limit(limit)
-        .cte("top_recent_merchants")
-    )
-    target_expense_ids = (
-        ledger_scoped_select(Expense, tenant_id)
-        .with_only_columns(Expense.id)
-        .where(
-            Expense.status == "confirmed",
-            Expense.merchant.is_not(None),
-            merchant_expr.in_(select(top_merchants.c.merchant)),
-        )
-    )
-    ranked_events = (
-        ledger_scoped_select(LedgerLearningEvent, tenant_id)
-        .with_only_columns(
-            LedgerLearningEvent.subject_id.label("subject_id"),
-            LedgerLearningEvent.after_payload.label("after_payload"),
-            func.row_number()
-            .over(partition_by=LedgerLearningEvent.subject_id, order_by=LedgerLearningEvent.id.desc())
-            .label("rn"),
-        )
-        .where(
-            LedgerLearningEvent.subject_kind == "expense",
-            LedgerLearningEvent.subject_id.in_(target_expense_ids),
-            LedgerLearningEvent.signal_type == "category_suggestion",
-            LedgerLearningEvent.event_type != "withdraw",
-        )
-        .subquery()
-    )
-    return list(
-        db.execute(
-            select(top_merchants.c.merchant, Expense.category, ranked_events.c.after_payload)
-            .join(
-                Expense,
-                and_(
-                    Expense.tenant_id == tenant_id,
-                    Expense.status == "confirmed",
-                    Expense.merchant.is_not(None),
-                    merchant_expr == top_merchants.c.merchant,
-                ),
-            )
-            .outerjoin(
-                ranked_events,
-                and_(ranked_events.c.subject_id == Expense.id, ranked_events.c.rn == 1),
-            )
-            .order_by(top_merchants.c.m_rank.asc(), ts_expr.desc(), Expense.id.desc())
-        ).all()
-    )
-
-
-def list_recent_merchants(
-    db: Session, tenant_id: str, *, limit: int = 8
-) -> list[dict[str, str]]:
-    if limit <= 0:
-        return []
-    rows = _recent_merchant_snapshot_rows(db, tenant_id, limit)
-    if not rows:
-        return []
-    order: list[str] = []
-    seen_merchants: set[str] = set()
-    category_by_merchant: dict[str, str] = {}
-    for raw_merchant, raw_category, after_payload in rows:
-        merchant = str(raw_merchant)
-        if merchant not in seen_merchants:
-            seen_merchants.add(merchant)
-            order.append(merchant)
-        if merchant in category_by_merchant:
-            continue
-        row_cat = (raw_category or "").strip() or "其他"
-        marked = parse_one_off_category(after_payload)
-        if marked is None or (marked != "*" and marked != row_cat):
-            category_by_merchant[merchant] = row_cat
+    ).all()
     return [
-        {"merchant": merchant, "category": category_by_merchant.get(merchant, "")}
-        for merchant in order
+        {"merchant": str(merchant), "category": (str(category).strip() if category else "") or "其他"}
+        for merchant, category in rows
     ]
 
 

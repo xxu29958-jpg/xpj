@@ -89,8 +89,6 @@ data class ExpenseDto(
     val exchangeRateSource: String? = null,
     val merchant: String?,
     val category: String,
-    @param:Json(name = "category_one_off")
-    val categoryOneOff: Boolean? = null,
     @param:Json(name = "category_suggestion")
     val categorySuggestion: PendingCategorySuggestionDto? = null,
     @param:Json(name = "duplicate_candidates")

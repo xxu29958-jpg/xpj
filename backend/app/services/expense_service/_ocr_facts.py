@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.models import BackgroundTask, Expense, LedgerLearningEvent, RuleApplicationChange
 from app.services.background_task_handler_api import OCR_TASK_TYPES
 from app.services.expense_accounting_time_service import refresh_legacy_expense_time
-from app.services.learning_service import OcrFactDraft, record_ocr_fact
+from app.services.learning_service import OcrFactDraft, read_ocr_facts, record_ocr_fact
 from app.services.ocr_service import OcrResult, ocr_fact_snapshot
 from app.services.ocr_service._apply import (
     _apply_ocr_home_snapshot,
@@ -52,11 +52,17 @@ def _ocr_task_completed_version_step(
     task: BackgroundTask,
     *,
     allowed_outcomes: frozenset[str] = frozenset({"updated", "no_result"}),
+    require_clean_notice: bool = False,
+    require_items_checked: bool = False,
 ) -> int | None:
     try:
         payload = json.loads(task.input_payload_json or "{}")
         summary = json.loads(task.result_summary_json or "{}")
     except (TypeError, ValueError):
+        return None
+    if require_clean_notice and summary.get("ocr_notice"):
+        return None
+    if require_items_checked and summary.get("items_checked") is not True:
         return None
     expected_ver = payload.get("expected_row_version")
     result_ver = summary.get("row_version")
@@ -104,12 +110,64 @@ def has_proven_no_diff_ocr_version_chain(
         for task in tasks
         if (
             step := _ocr_task_completed_version_step(
-                task, allowed_outcomes=frozenset({"no_result"})
+                task,
+                allowed_outcomes=frozenset({"no_result"}),
+                require_clean_notice=True,
+                require_items_checked=True,
             )
         )
         is not None
     }
     return all(version in no_diff_steps for version in range(from_row_version, to_row_version))
+
+
+def _latest_ocr_fact_public_id(db: Session, expense: Expense) -> str | None:
+    fact = read_ocr_facts(db, tenant_id=expense.tenant_id, expenses=[expense]).get(expense.id)
+    return fact.public_id if fact is not None else None
+
+
+def choices_match_current_ocr_fact(
+    db: Session,
+    expense: Expense,
+    *,
+    field_choices=None,
+    time_choice=None,
+) -> bool:
+    ids = [c.evidence_public_id for c in (field_choices or ()) if c.source != "notification"]
+    if time_choice is not None and time_choice.source != "notification":
+        ids.append(time_choice.evidence_public_id)
+    if not ids:
+        return True
+    latest_id = _latest_ocr_fact_public_id(db, expense)
+    return latest_id is not None and all(eid == latest_id for eid in ids)
+
+
+def _json_image_evidence_id(item: object) -> str | None:
+    if not isinstance(item, dict) or item.get("source") == "notification":
+        return None
+    eid = item.get("evidence_public_id")
+    return eid if isinstance(eid, str) and eid else None
+
+
+def _form_choices_match_current_ocr_fact(
+    db: Session,
+    expense: Expense,
+    form_values: dict[str, str],
+) -> bool:
+    ids: list[str] = []
+    for key in ("recognition_field_choices", "recognition_time_choice"):
+        if not (raw := form_values.get(key)):
+            continue
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        items = parsed if isinstance(parsed, list) else [parsed]
+        ids.extend(eid for item in items if (eid := _json_image_evidence_id(item)) is not None)
+    if not ids:
+        return True
+    latest_id = _latest_ocr_fact_public_id(db, expense)
+    return latest_id is not None and all(eid == latest_id for eid in ids)
 
 
 def resolve_submitted_row_version(
@@ -122,11 +180,15 @@ def resolve_submitted_row_version(
     if not form_values or conflict or not form_values.get("expected_row_version"):
         return expense.row_version
     raw_expected = form_values["expected_row_version"]
-    if raw_expected.isdigit() and has_proven_no_diff_ocr_version_chain(
-        db,
-        expense,
-        from_row_version=int(raw_expected),
-        to_row_version=expense.row_version,
+    if (
+        raw_expected.isdigit()
+        and has_proven_no_diff_ocr_version_chain(
+            db,
+            expense,
+            from_row_version=int(raw_expected),
+            to_row_version=expense.row_version,
+        )
+        and _form_choices_match_current_ocr_fact(db, expense, form_values)
     ):
         return expense.row_version
     return raw_expected

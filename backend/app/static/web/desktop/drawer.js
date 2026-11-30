@@ -98,7 +98,7 @@
     let restoreFocusTo = null;
     let backgroundState = [];
     const wideReview = window.matchMedia("(min-width: 80rem)");
-    let reviewController = null, continuation = null;
+    let reviewController = null;
     const prefetchedFragments = new Map();
     let opening = 0;
     let submitting = false;
@@ -149,7 +149,6 @@
 
     function releaseCurrent() {
       const released = reviewController?.dispose(); reviewController = null;
-      window.clearTimeout(continuation); continuation = null;
       window.TicketboxExpenseReview?.refreshShelf();
       return released;
     }
@@ -547,7 +546,6 @@
       markCurrent(following);
       following.setAttribute("aria-expanded", "true");
       bindFragment();
-      resyncRowConsumers();
       focusDrawer();
       prefetchFollowing(following);
       return true;

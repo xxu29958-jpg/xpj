@@ -36,7 +36,6 @@ from app.models.app_meta import (
 from app.services.app_meta_service import get_value, set_value
 from app.services.learning_service._cleanup import (
     CleanupReport,
-    _prunable_learning_event,
     _unreferenced_decision,
     cleanup_expired_learning_tables,
 )
@@ -122,8 +121,6 @@ def _expired_count(
     stmt = select(model).where(model.retention_days > 0)
     if model is AlgorithmDecision:
         stmt = stmt.where(_unreferenced_decision())
-    elif model is LedgerLearningEvent:
-        stmt = stmt.where(_prunable_learning_event())
     if tenant_id is not None:
         stmt = stmt.where(model.tenant_id == tenant_id)
     rows = list(db.scalars(stmt))

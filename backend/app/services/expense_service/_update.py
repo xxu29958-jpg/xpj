@@ -23,7 +23,10 @@ from app.services.expense_service._field_mutation import apply_expense_fields_to
 from app.services.expense_service._helpers import (
     _ensure_pending_expense_can_confirm,
 )
-from app.services.expense_service._ocr_facts import has_proven_no_diff_ocr_version_chain
+from app.services.expense_service._ocr_facts import (
+    choices_match_current_ocr_fact,
+    has_proven_no_diff_ocr_version_chain,
+)
 from app.services.expense_service._query import get_expense, resolve_expense
 from app.services.expense_split_service import validate_current_expense_split_allocation
 from app.services.optimistic_concurrency import claim_row_with_token
@@ -52,6 +55,8 @@ def _claim_expense_for_update(
     tenant_id: str,
     expected_row_version: int,
     claimed_at: datetime,
+    field_choices=None,
+    time_choice=None,
 ) -> Expense:
     """ADR-0038 atomic optimistic-concurrency claim for ``PATCH /api/expenses/{id}``.
 
@@ -87,6 +92,11 @@ def _claim_expense_for_update(
             current,
             from_row_version=expected_row_version,
             to_row_version=current.row_version,
+        ) and choices_match_current_ocr_fact(
+            db,
+            current,
+            field_choices=field_choices,
+            time_choice=time_choice,
         ):
             rebased = claim_row_with_token(
                 db,
@@ -133,6 +143,8 @@ def update_expense(
         tenant_id=tenant_id,
         expected_row_version=payload.expected_row_version,
         claimed_at=now_utc(),
+        field_choices=payload.recognition_field_choices,
+        time_choice=payload.recognition_time_choice,
     )
     amount_before = expense.amount_cents
     original_before = funding_money_identity(expense)
@@ -290,7 +302,9 @@ def confirm_expense(
     ``confirmed`` row returns 200 with a known nonzero token. An unknown
     zero basis cannot start a new command; accepted keys replay in the caller.
     A stale snapshot against a still-``pending`` row → 409 ``state_conflict``
-    via the DB-level ``row_version = expected`` predicate.
+    via the DB-level ``row_version = expected`` predicate, unless every
+    intervening step is a proven zero-diff OCR revision chain, in which case one
+    conditional rebase claim against the latest ``row_version`` is attempted.
 
     ADR-0042: ``commit=False`` lets the idempotent confirm route fold the
     key claim + this status flip + ``mark_idempotency_succeeded`` into ONE

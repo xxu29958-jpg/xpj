@@ -26,10 +26,7 @@ interface LedgerActions {
         category: String? = null,
         tag: String? = null,
     ): Result<CsvExport>
-    suspend fun createManualExpense(
-        draft: ExpenseDraft,
-        expectedBinding: LogicalSessionBinding? = null,
-    ): Result<Expense>
+    suspend fun createManualExpense(draft: ExpenseDraft): Result<Expense>
 
     /**
      * Apply one atomic correction to [expenses]. The server validates all OCC

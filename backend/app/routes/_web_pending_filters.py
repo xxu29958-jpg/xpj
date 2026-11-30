@@ -26,7 +26,7 @@ def matches_pending_filter(view: dict, filter_key: str) -> bool:
 
 
 def parse_batch_ids_raw(batch_ids_raw: str) -> list[int]:
-    return [int(p) for p in batch_ids_raw.split(",") if p.isascii() and p.isdigit()]
+    return list(dict.fromkeys(int(p) for p in batch_ids_raw.split(",") if p.isascii() and p.isdigit()))
 
 
 def review_queue_position(

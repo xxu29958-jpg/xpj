@@ -227,7 +227,7 @@ internal data class CaptureReviewTarget(
     val bulk get() = ids.size > 1
 
     fun open(actions: PendingScreenChromeActions) {
-        if (bulk) actions.onOpenUploadBulkConfirm(ids.toSet())
+        if (bulk) actions.onOpenUploadBulkConfirm(batchIds.toSet())
         else actions.onOpenUploadBatchExpense?.invoke(ids.first(), batchIds) ?: actions.onOpenUploadExpense(ids.first())
     }
 }

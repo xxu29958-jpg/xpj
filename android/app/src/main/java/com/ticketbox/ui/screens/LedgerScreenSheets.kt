@@ -10,14 +10,23 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
 import com.ticketbox.R
+import com.ticketbox.data.repository.ExpenseFundingInput
+import com.ticketbox.data.repository.fundingInputAdapter
+import com.ticketbox.domain.model.CurrencyCode
+import com.ticketbox.domain.model.DEFAULT_EXPENSE_CATEGORIES
+import com.ticketbox.domain.model.Expense
+import com.ticketbox.domain.model.FinancialAccount
 import com.ticketbox.domain.model.shiftLedgerMonth
 import com.ticketbox.ui.asString
 import com.ticketbox.ui.components.AppSheetScaffold
@@ -34,7 +43,8 @@ import com.ticketbox.ui.screens.ledger.LedgerToolsSheetActions
 import com.ticketbox.ui.screens.ledger.LedgerToolsSheetState
 import com.ticketbox.viewmodel.LedgerMonthsLoadState
 import com.ticketbox.viewmodel.LedgerUiState
-import kotlinx.coroutines.flow.first
+import java.util.UUID
+import kotlinx.coroutines.flow.firstOrNull
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,6 +110,66 @@ internal fun ledgerMonthPickerListState(loadState: LedgerMonthsLoadState): Month
 internal fun ledgerExportAvailable(state: LedgerUiState): Boolean =
     state.items.isNotEmpty() && !state.exporting && state.exportFile == null && state.dataQualityFilter == null
 
+internal data class ContinuedManualSeed(
+    val seq: Int = 0,
+    val currency: CurrencyCode? = null,
+    val merchant: String = "",
+    val category: String = DEFAULT_EXPENSE_CATEGORIES.first(),
+    val fundingJson: String = "[]",
+)
+
+private val ContinuedManualSeedSaver = listSaver<ContinuedManualSeed, String>(
+    save = { listOf(it.seq.toString(), it.currency?.storageKey.orEmpty(), it.merchant, it.category, it.fundingJson) },
+    restore = {
+        ContinuedManualSeed(
+            seq = it[0].toIntOrNull() ?: 0,
+            currency = CurrencyCode.fromStorageKeyOrNull(it[1]),
+            merchant = it[2],
+            category = it[3].ifBlank { DEFAULT_EXPENSE_CATEGORIES.first() },
+            fundingJson = it[4].ifBlank { "[]" },
+        )
+    },
+)
+
+internal fun nextContinuedManualSeed(
+    previousSeq: Int,
+    receipt: Expense,
+    submitted: ManualExpenseSheetDraft?,
+    accounts: List<FinancialAccount> = emptyList(),
+): ContinuedManualSeed {
+    val currency = submitted?.currency ?: receipt.originalCurrencyCode
+    val merchant = submitted?.merchant ?: receipt.merchant.orEmpty()
+    val nextCategory = if (submitted?.categoryChoice == "one_off") {
+        DEFAULT_EXPENSE_CATEGORIES.first()
+    } else {
+        submitted?.category?.ifBlank { DEFAULT_EXPENSE_CATEGORIES.first() } ?: receipt.category
+    }
+    val nextFunding = continuedSingleFundingJson(receipt.pendingSync, currency, submitted?.fundingJson.orEmpty(), accounts)
+    return ContinuedManualSeed(previousSeq + 1, currency, merchant, nextCategory, nextFunding)
+}
+
+internal fun continuedSingleFundingJson(
+    pendingSync: Boolean,
+    currency: CurrencyCode?,
+    rawFundingJson: String,
+    accounts: List<FinancialAccount>,
+): String {
+    if (pendingSync || currency == null) return "[]"
+    val single = runCatching { fundingInputAdapter.fromJson(rawFundingJson) }.getOrNull()?.singleOrNull() ?: return "[]"
+    val live = accounts.firstOrNull {
+        it.publicId == single.accountId && !it.archived && it.creditKind != "one_off"
+    } ?: return "[]"
+    val carried = ExpenseFundingInput(
+        UUID.randomUUID().toString(),
+        live.publicId,
+        live.rowVersion,
+        live.name,
+        live.currencyCode,
+        currency.storageKey,
+    )
+    return fundingInputAdapter.toJson(listOf(carried))
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LedgerManualSheetHost(
@@ -107,86 +177,84 @@ private fun LedgerManualSheetHost(
     chromeState: LedgerScreenChromeState,
     actions: LedgerScreenActions,
 ) {
-    if (state.readOnly) {
-        LaunchedEffect(Unit) { chromeState.showManualSheet = false }
-        return
+    if (!chromeState.showManualSheet || state.readOnly) return
+    val dismissManualSheet = {
+        chromeState.continueManualEntry = false
+        chromeState.showManualSheet = false
+        actions.onManualCreateSettled()
     }
-    val binding = state.sessionBindingKey
-    val session = rememberSaveable(binding, saver = LedgerManualEntrySession.saver(binding)) { LedgerManualEntrySession(binding) }
-    val fundsRepository = LocalFundsRepository.current
-    session.invalidateIfChanged(state.ledgerCurrency)
-    LaunchedEffect(state.manualCreateResult) {
-        val receipt = state.manualCreateResult ?: return@LaunchedEffect
-        chromeState.lastManualCreation = receipt
-        val draftBeforeAccept = session.editor?.value
-        val resolvedFunding = if (session.continueRequested && !receipt.pendingSync && draftBeforeAccept != null && fundsRepository != null) {
-            val access = fundsRepository.access().first()
-            if (access != null) {
-                fundsRepository.reads.accounts(access.binding).fold(
-                    onSuccess = { read -> resolveContinuedFunding(true, receipt.pendingSync, draftBeforeAccept, read.value, read.fromCache) },
-                    onFailure = { "[]" },
-                )
-            } else "[]"
-        } else "[]"
-        val matchedCurrent = session.accepted(receipt, resolvedFunding)
-        if (matchedCurrent) chromeState.showManualSheet = session.continued
-        if (matchedCurrent || receipt.clientRef != null) actions.onManualCreateSettled()
-    }
-    if (!chromeState.showManualSheet) return
-    val dismiss = {
-        if (state.manualCreateResult?.clientRef != session.editor?.value?.clientRef || state.manualCreateResult == null) {
-            chromeState.showManualSheet = false
-            actions.onManualCreateSettled()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val draftState = rememberSaveableStateHolder()
+    ModalBottomSheet(onDismissRequest = dismissManualSheet, sheetState = sheetState) {
+        draftState.SaveableStateProvider("manual-entry") {
+            PreparedManualExpenseSheet(state, chromeState, actions, dismissManualSheet)
         }
-    }
-    com.ticketbox.ui.components.AppBusyGuardedSheet(
-        isSubmitting = state.creatingManual, onDismiss = dismiss, skipPartiallyExpanded = true,
-    ) {
-        PreparedManualExpenseSheet(state, actions, session, dismiss)
     }
 }
 
 @Composable
-private fun PreparedManualExpenseSheet(state: LedgerUiState, actions: LedgerScreenActions,
-    session: LedgerManualEntrySession, onDismiss: () -> Unit) {
+private fun PreparedManualExpenseSheet(
+    state: LedgerUiState,
+    chromeState: LedgerScreenChromeState,
+    actions: LedgerScreenActions,
+    onDismiss: () -> Unit,
+) {
+    var currency by rememberSaveable { mutableStateOf<CurrencyCode?>(null) }
     var loading by remember { mutableStateOf(true) }
     var attempt by remember { mutableIntStateOf(0) }
-    val captured = session.currency
-    LaunchedEffect(attempt, captured) {
-        if (captured != null) session.prepared(captured)
-        else {
-            loading = true
-            session.prepared(actions.onPrepareManualCreate())
-            loading = false
-        }
+    var seed by rememberSaveable(stateSaver = ContinuedManualSeedSaver) { mutableStateOf(ContinuedManualSeed()) }
+    var latestDraft by remember { mutableStateOf<ManualExpenseSheetDraft?>(null) }
+    var submittedDraft by remember { mutableStateOf<ManualExpenseSheetDraft?>(null) }
+    val fundsRepo = LocalFundsRepository.current
+    LaunchedEffect(attempt) {
+        if (currency != null) { loading = false; return@LaunchedEffect }
+        loading = true; currency = actions.onPrepareManualCreate(); loading = false
     }
+    LaunchedEffect(state.manualCreateError) {
+        if (state.manualCreateError != null) chromeState.continueManualEntry = false
+    }
+    LaunchedEffect(state.manualCreateResult, chromeState.continueManualEntry) {
+        val created = state.manualCreateResult ?: return@LaunchedEffect
+        if (!chromeState.continueManualEntry) return@LaunchedEffect
+        val liveAccounts = fundsRepo?.access()?.firstOrNull()?.let { access ->
+            fundsRepo.reads.accounts(access.binding).getOrNull()?.value
+        }.orEmpty()
+        seed = nextContinuedManualSeed(seed.seq, created, submittedDraft, liveAccounts)
+        chromeState.continueManualEntry = false
+        actions.onManualCreateSettled()
+    }
+    val captured = currency
     if (captured == null) {
         AppSheetScaffold(title = stringResource(R.string.ledger_manual_sheet_title)) {
-            if (loading) {
-                CircularProgressIndicator()
-                Text(stringResource(R.string.ledger_manual_currency_loading))
-            } else {
+            if (loading) { CircularProgressIndicator(); Text(stringResource(R.string.ledger_manual_currency_loading)) }
+            else {
                 Text(stringResource(R.string.currency_unconfirmed_write_blocked))
                 TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.common_retry)) }
             }
         }
-    } else {
-        val editor = session.editor ?: return
-        androidx.compose.runtime.key(editor.value.clientRef) {
-            ManualExpenseForm(
-                state = ManualExpenseSheetState(categories = state.categories, saving = state.creatingManual,
-                    recentMerchants = state.recentMerchants, initialCurrency = editor.value.currency,
-                    ledgerHomeCurrency = editor.value.homeCurrency, continued = session.continued,
-                    errorMessage = state.manualCreateError?.asString()),
-                actions = ManualExpenseSheetActions(
-                    onCreate = { actions.onManualCreate(session.beginSubmit(it, continueEntry = false)) },
-                    onCreateAndContinue = { draft -> actions.onManualCreate(session.beginSubmit(draft, continueEntry = true)) },
-                    onDiscard = { session.discard(); actions.onManualCreateSettled() },
-                    onDismiss = onDismiss,
-                ),
-                editor = editor,
-            )
-        }
+    } else key(seed.seq) {
+        ManualExpenseSheet(
+            state = ManualExpenseSheetState(
+                categories = state.categories,
+                saving = state.creatingManual,
+                recentMerchants = state.recentMerchants,
+                initialCurrency = seed.currency ?: captured,
+                ledgerHomeCurrency = captured,
+                errorMessage = state.manualCreateError?.asString(),
+                continued = seed.seq > 0,
+            ),
+            actions = ManualExpenseSheetActions(
+                onCreate = { chromeState.continueManualEntry = false; actions.onManualCreate(it) },
+                onDismiss = onDismiss,
+                onCreateAndContinue = {
+                    submittedDraft = latestDraft
+                    chromeState.continueManualEntry = true
+                    actions.onManualCreate(it)
+                },
+            ),
+            initials = ManualExpenseSheetInitials(merchant = seed.merchant, category = seed.category, fundingJson = seed.fundingJson),
+            onDraftChange = { latestDraft = it },
+        )
     }
 }
 
@@ -253,8 +321,6 @@ private fun LedgerBulkEditHost(
                 message = state.message.takeIf { state.messageTone == com.ticketbox.domain.model.MessageTone.Danger },
             ),
             actions = LedgerBulkEditSheetActions(
-                // A1: reason 随动作贯通到 backend 原子批量更正（Codex 接缝：
-                // LedgerScreenActions 的这两个字段类型随之变为 (String, String)）。
                 onApplyCategory = { category, reason -> actions.onApplyBatchCategory(category, reason) },
                 onApplyTags = { tags, reason -> actions.onApplyBatchTags(tags, reason) },
                 onDismiss = { chromeState.showBulkEdit = false },

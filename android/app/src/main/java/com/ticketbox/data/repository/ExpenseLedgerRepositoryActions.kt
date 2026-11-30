@@ -12,7 +12,6 @@ import java.util.UUID
 
 internal class ExpenseLedgerRepositoryActions(
     private val core: ExpenseRepositoryCore,
-    private val manualCreation: ExpenseManualCreation,
 ) : LedgerActions {
     private val confirmedBatchIntentLock = Any()
     private var unresolvedConfirmedBatchIntent: ConfirmedBatchIntent? = null
@@ -86,10 +85,11 @@ internal class ExpenseLedgerRepositoryActions(
         }
     }
 
-    override suspend fun createManualExpense(
-        draft: ExpenseDraft,
-        expectedBinding: LogicalSessionBinding?,
-    ): Result<Expense> = manualCreation.createLedgerEntry(draft, expectedBinding)
+    override suspend fun createManualExpense(draft: ExpenseDraft): Result<Expense> = core.errorHandler.safeCall {
+        require(draft.amountCents != null || draft.originalAmountMinor != null) { "请先填写金额。" }
+        val bound = core.ledgerRequestGuard.bind()
+        core.enqueueLocalCreate(bound, draft, draft.clientRef?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString())
+    }
 
     override suspend fun applyConfirmedBatch(
         expenses: List<Expense>,

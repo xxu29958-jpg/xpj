@@ -1,0 +1,253 @@
+"""Focused real-runtime regression tests for simplified user journeys J1-J5."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date, timedelta
+from html import unescape
+from uuid import uuid4
+
+from sqlalchemy import func, select
+
+from app.database import SessionLocal
+from app.middleware.csrf import CSRF_COOKIE_NAME
+from app.models import AccountMovement, BackgroundTask, Expense, FinancialAccount
+from app.routes.web_auth import PAIRING_ATTEMPT_COOKIE_NAME, SESSION_COOKIE_NAME
+from app.services import owner_console_service as owner_svc
+from app.services.currency_binding_service import resolve_write_capability
+from app.services.expense_accounting_time_service import refresh_legacy_expense_time
+from app.services.expense_service._enrich import _apply_enrichment, _PreparedEnrichment
+from app.services.funds_query import account_balance
+from app.services.ocr_service._apply import (
+    _apply_ocr_home_snapshot,
+    _expense_ocr_materialization_money_context,
+)
+from app.services.ocr_service._models import OcrExtraction, OcrResult, OcrRun
+from app.services.time_service import now_utc
+from tests._journey_test_support import (
+    DB_MARKS,
+    NEW,
+    ORIGIN,
+    BrowserPage,
+    Journey,
+    browser_page,
+    hidden,
+    installed_web,
+    journey,
+    seed_pending,
+)
+
+__all__ = ["browser_page", "installed_web", "journey"]
+pytestmark = DB_MARKS
+
+
+def test_j1_expired_owner_entry_preserves_target_ledger_across_reordered_tabs(installed_web) -> None:
+    with SessionLocal() as db:
+        ledger_a = owner_svc.do_create_ledger(db, name="旅行账本").ledger_id
+        ledger_b = owner_svc.do_create_ledger(db, name="装修账本").ledger_id
+
+    owner_page = installed_web.browser.get("/owner/ledgers")
+    csrf_cookie = owner_page.cookies.get(CSRF_COOKIE_NAME) or installed_web.browser.cookies.get(CSRF_COOKIE_NAME)
+    assert csrf_cookie
+
+    def open_target(target_id: str):
+        form_html = next(
+            c for c in re.findall(r'<form[^>]*action="/web/auth/ledgers"[^>]*>.*?</form>', owner_page.text, flags=re.DOTALL)
+            if f'value="{target_id}"' in c and 'value="/web"' in c
+        )
+        r1 = installed_web.browser.post(
+            "/web/auth/ledgers",
+            data={k: unescape(v) for k, v in re.findall(r'name="([^"]+)"[^>]*value="([^"]*)"', form_html)},
+            headers={"Cookie": f"{CSRF_COOKIE_NAME}={csrf_cookie}", "Origin": ORIGIN},
+            follow_redirects=False,
+        )
+        assert r1.status_code == 303 and r1.headers["location"].startswith("/web/auth/local")
+        local_page = installed_web.browser.get(r1.headers["location"])
+        assert f'value="{target_id}" checked' in local_page.text or f'checked value="{target_id}"' in local_page.text
+        return local_page, local_page.cookies.get(PAIRING_ATTEMPT_COOKIE_NAME)
+
+    page_a, attempt_a = open_target(ledger_a)
+    page_b, attempt_b = open_target(ledger_b)
+    assert attempt_a and attempt_b
+
+    # Tab A submits even after Tab B overwrote the shared pairing-attempt cookie with attempt_b:
+    confirm_a = installed_web.browser.post(
+        "/web/auth/local",
+        data={**hidden(page_a), "ledger_id": ledger_a},
+        headers={"Cookie": f"{CSRF_COOKIE_NAME}={csrf_cookie}; {PAIRING_ATTEMPT_COOKIE_NAME}={attempt_b}", "Origin": ORIGIN},
+        follow_redirects=False,
+    )
+    assert confirm_a.status_code == 303
+    tok_a = confirm_a.cookies.get(SESSION_COOKIE_NAME)
+    landed = installed_web.browser.get(confirm_a.headers["location"], headers={"Cookie": f"{SESSION_COOKIE_NAME}={tok_a}"}, follow_redirects=True)
+    assert landed.status_code == 200 and "旅行账本" in landed.text
+
+
+def test_j2_batch_queue_scope_stays_bounded_when_newer_pending_arrives(journey: Journey) -> None:
+    with SessionLocal() as db:
+        first = seed_pending(db, journey.ledger, "批次一", amount=1100)
+        second = seed_pending(db, journey.ledger, "批次二", amount=2200)
+        db.commit()
+        batch_ids = f"{first.id},{second.id}"
+        first_id, second_id = first.id, second.id
+
+    with SessionLocal() as db:
+        outsider = seed_pending(db, journey.ledger, "批次外新单", amount=3300)
+        db.commit()
+        outsider_id = outsider.id
+
+    edit_1 = journey.get(f"/web/expenses/{first_id}/edit", ledger_id=journey.ledger, return_to="pending", return_batch_ids=batch_ids)
+    resp_1 = journey.post(
+        f"/web/expenses/{first_id}/confirm",
+        {**hidden(edit_1), "expected_row_version": "1", "save_before_confirm": "0", "idempotency_key": str(uuid4()), "return_to": "pending", "return_batch_ids": batch_ids},
+    )
+    assert resp_1.status_code == 303
+    done_1 = journey.get(resp_1.headers["location"])
+    assert f"/web/expenses/{second_id}/edit" in done_1.text and f"/web/expenses/{outsider_id}/edit" not in done_1.text
+
+
+def test_j3_continue_carries_single_account_and_refuses_cleared_funding_amount(journey: Journey, browser_page: BrowserPage) -> None:
+    with SessionLocal() as db:
+        resolve_write_capability(db)
+        acct = FinancialAccount(
+            tenant_id=journey.ledger,
+            owner_account_id=journey.installed.installation_account_id,
+            visibility="ledger",
+            name="招行卡",
+            kind="bank",
+            currency_code="CNY",
+            balance_known=True,
+            opening_date=date(2026, 1, 1),
+            opening_source="期初核对",
+        )
+        db.add(acct)
+        db.flush()
+        db.add(AccountMovement(
+            tenant_id=journey.ledger, account_id=acct.id, event_public_id=acct.public_id,
+            component_id="opening", kind="opening", amount_minor=50_000, home_amount_cents=50_000,
+            home_currency_code="CNY", occurred_on=date(2026, 1, 1), note="期初",
+            actor_account_id=journey.installed.installation_account_id,
+        ))
+        db.commit()
+        acct_pub = acct.public_id
+
+    # 1. Inline continue carries merchant + refreshed single account row_version, while one_off category resets to 其他:
+    form = journey.new_form()
+    funding_1 = json.dumps([{
+        "component_id": str(uuid4()), "account_public_id": acct_pub, "account_row_version": 1,
+        "account_currency": "CNY", "account_name": "招行卡", "expense_currency": "CNY",
+        "expense_amount": "18.50", "account_amount": "18.50", "tracks_total": True,
+    }])
+    r_inline = journey.post(NEW, {**form, "merchant": "瑞幸", "category": "商务招待", "category_choice": "one_off", "funding_json": funding_1, "after_save": "continue"}, inline=True)
+    assert r_inline.status_code == 200
+    body = r_inline.json()
+    assert body["merchant"] == "瑞幸" and body["category"] == "其他"
+    carried_rows = json.loads(body["carried_funding_json"])
+    assert len(carried_rows) == 1 and carried_rows[0]["account_row_version"] == 2 and carried_rows[0]["tracks_total"] is True
+
+    # 2. Real Edge: explicitly clearing the funding part amount returns 422 without debiting the account:
+    browser_page.open_form(ledger_id=journey.ledger)
+    browser_page.fill("amount_major", "30.00")
+    browser_page.js('document.querySelector("[data-funding-add]").click()')
+    browser_page.script(
+        'const sel = f.querySelector("[data-funding-rows] select"); sel.value = args[0]; sel.dispatchEvent(new Event("change", {bubbles:true}));',
+        acct_pub,
+    )
+    browser_page.script(
+        'const inp = f.querySelector(\'[data-funding-amount-key="expense_amount"]\'); inp.value = ""; inp.dispatchEvent(new Event("input", {bubbles:true}));'
+    )
+    browser_page.js('document.querySelector("button[data-manual-next-entry]").click()')
+    browser_page.wait('!document.querySelector("[data-manual-error]").hidden')
+    err_text = browser_page.js('document.querySelector("[data-manual-error]").textContent')
+    assert "补填" in err_text or "核对" in err_text
+    with SessionLocal() as db:
+        live_acct = db.scalar(select(FinancialAccount).where(FinancialAccount.public_id == acct_pub))
+        assert account_balance(db, live_acct) == 50_000 - 1850
+
+
+def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_conflict(journey: Journey, browser_page: BrowserPage) -> None:
+    now = now_utc().replace(microsecond=0)
+    same_text = "便利蜂\n合计 ¥12.80"
+    diff_base_text = "便利蜂\n合计 ¥18.50"
+    changed_items_text = "便利蜂\n可颂 10.00\n生椰 8.50\n合计 18.50"
+    actor_id = journey.installed.installation_account_id
+    with SessionLocal() as db:
+        resolve_write_capability(db)
+        exp_same = Expense(
+            tenant_id=journey.ledger, merchant="便利蜂", category="购物", amount_cents=1280,
+            original_amount_minor=1280, original_currency_code="CNY", home_currency_code="CNY",
+            fx_status="ready", source="拍照上传", raw_text=same_text, confidence=0.95,
+            ocr_draft_fields="[]", status="pending", row_version=1, created_at=now, expense_time=now,
+        )
+        exp_item_diff = Expense(
+            tenant_id=journey.ledger, merchant="便利蜂", category="购物", amount_cents=1850,
+            original_amount_minor=1850, original_currency_code="CNY", home_currency_code="CNY",
+            fx_status="ready", source="拍照上传", raw_text=diff_base_text, confidence=0.95,
+            ocr_draft_fields="[]", status="pending", row_version=1, created_at=now - timedelta(minutes=1), expense_time=now,
+        )
+        for row in (exp_same, exp_item_diff):
+            refresh_legacy_expense_time(db, row)
+            _apply_ocr_home_snapshot(row, _expense_ocr_materialization_money_context(row))
+        db.add_all([exp_same, exp_item_diff])
+        db.flush()
+        t_same = BackgroundTask(
+            public_id=uuid4().hex, tenant_id=journey.ledger, task_type="expense_enrichment",
+            status="running", source_expense_id=exp_same.id, initiated_by_account_id=actor_id,
+            input_payload_json=json.dumps({"expense_id": exp_same.id, "tenant_id": journey.ledger, "expected_row_version": 1}),
+        )
+        t_diff = BackgroundTask(
+            public_id=uuid4().hex, tenant_id=journey.ledger, task_type="expense_enrichment",
+            status="running", source_expense_id=exp_item_diff.id, initiated_by_account_id=actor_id,
+            input_payload_json=json.dumps({"expense_id": exp_item_diff.id, "tenant_id": journey.ledger, "expected_row_version": 1}),
+        )
+        db.add_all([t_same, t_diff])
+        db.commit()
+        same_id, same_tid, diff_id, diff_tid = exp_same.id, t_same.id, exp_item_diff.id, t_diff.id
+
+    edit_same = journey.get(f"/web/expenses/{same_id}/edit", ledger_id=journey.ledger, return_to="pending")
+    edit_diff = journey.get(f"/web/expenses/{diff_id}/edit", ledger_id=journey.ledger, return_to="pending")
+
+    run_same = OcrRun(extractions=(OcrExtraction("rapidocr", "v1", OcrResult(raw_text=same_text, amount_cents=1280, merchant="便利蜂", category="购物", confidence=0.95)),), notice=None)
+    run_diff = OcrRun(extractions=(OcrExtraction("rapidocr", "v1", OcrResult(raw_text=changed_items_text, amount_cents=1850, merchant="便利蜂", category="购物", confidence=0.95)),), notice=None)
+    assert _apply_enrichment(same_id, journey.ledger, "Asia/Shanghai", _PreparedEnrichment(1, None, None, False, run_same), None, None, same_tid).outcome == "no_result"
+    assert _apply_enrichment(diff_id, journey.ledger, "Asia/Shanghai", _PreparedEnrichment(1, None, None, False, run_diff), None, None, diff_tid).row_version == 2
+    with SessionLocal() as db:
+        db.get(BackgroundTask, same_tid).status = "completed"
+        db.get(BackgroundTask, diff_tid).status = "completed"
+        db.commit()
+
+    # Zero-diff OCR confirms cleanly (303), while changed-items OCR enforces 409 OCC:
+    ok_resp = journey.post(f"/web/expenses/{same_id}/confirm", {**hidden(edit_same), "expected_row_version": "1", "save_before_confirm": "0", "idempotency_key": str(uuid4()), "return_to": "pending"})
+    assert ok_resp.status_code == 303
+    occ_resp = journey.post(f"/web/expenses/{diff_id}/confirm", {**hidden(edit_diff), "expected_row_version": "1", "save_before_confirm": "0", "idempotency_key": str(uuid4()), "return_to": "pending"})
+    assert occ_resp.status_code == 409
+
+    # J5b in real Edge: lost-ACK submitted draft auto-reconciles on reopen, while a conflicting reuse stays blocked:
+    browser_page.open_form(ledger_id=journey.ledger)
+    ref = browser_page.js('document.querySelector("[name=client_ref]").value')
+    browser_page.fill("amount_major", "15.50")
+    browser_page.fill("merchant", "全家")
+    browser_page.script(
+        'f.addEventListener("submit", async ev => { ev.preventDefault(); await fetch(f.action, {method:"POST", body:new FormData(f), redirect:"manual"}); window.__dropped = true; }, {once:true}); f.requestSubmit();'
+    )
+    browser_page.wait("window.__dropped === true")
+    browser_page.goto(f"/web/confirmed?ledger_id={journey.ledger}")
+    browser_page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
+    browser_page.wait(f'!window.TicketboxManualDrafts.read({json.dumps(ref)}) && document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"')
+    assert browser_page.js('!document.querySelector("[data-manual-saved-banner]").hidden') is True
+
+    # Seed conflicting 22.00 CNY under same ref and reopen:
+    browser_page.script(
+        'const [ref] = args; const scope = JSON.parse(f.dataset.manualDraftScope); '
+        'const base = Object.fromEntries(d.fields.filter(n => f.elements.namedItem(n)).map(n => [n, f.elements.namedItem(n).value || ""])); '
+        'd.save(scope, ref, "submitted", {...base, amount_major: "22.00", currency_code: "CNY", merchant: "全家", category: "餐饮"});',
+        ref,
+    )
+    browser_page.goto(f"/web/confirmed?ledger_id={journey.ledger}")
+    browser_page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
+    browser_page.wait('document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "blocked"')
+    assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.values.amount_major') == "22.00"
+    assert browser_page.js('document.querySelector("[data-manual-saved-banner]").hidden') is True
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Expense).where(Expense.tenant_id == journey.ledger, Expense.source == "手动记账")) == 1

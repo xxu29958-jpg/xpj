@@ -58,37 +58,22 @@
       return record;
     }
 
-    function resolveBlockedServerResult(previous, phase, serverResult) {
-      const candidate = serverResult || (previous ? previous.serverResult : "") || "";
-      return phase === "blocked" && ["rejected", "conflict"].includes(candidate) ? candidate : "";
-    }
-
-    function assertValidTransition(previous, next, serverResult) {
-      if (!previous) return;
-      if (!matches(previous.scope, next.scope)) throw Error("draft_binding_changed");
-      if (previous.serverResult === "conflict" && next.phase !== "blocked") throw Error("conflicted_draft_is_blocked");
-      if (previous.phase === "editing" || serverResult === "rejected") return;
-      if (next.phase === "editing" || JSON.stringify(fieldValues(previous.values)) !== JSON.stringify(next.values)) {
-        throw Error("submitted_snapshot_is_immutable");
-      }
-    }
-
-    function resolveSavedAfterSave(previous, phase, afterSave) {
-      if (phase === "editing") return "";
-      const candidate = afterSave || (previous ? previous.afterSave : "") || "";
-      return candidate === "continue" ? "continue" : "";
-    }
-
-    function save(scope, ref, phase, values, serverResult = "", afterSave = "") {
+    function save(scope, ref, phase, values, serverResult = "") {
       const next = {version: 1, scope: scopeValue(scope), clientRef: ref, phase,
         values: fieldValues(values), updatedAt: Date.now()};
       if (!["editing", "submitted", "blocked"].includes(phase)) throw Error("invalid_draft_phase");
       const previous = read(ref);
-      const sticky = resolveBlockedServerResult(previous, phase, serverResult);
-      if (sticky) next.serverResult = sticky;
-      const cont = resolveSavedAfterSave(previous, phase, afterSave);
-      if (cont) next.afterSave = cont;
-      assertValidTransition(previous, next, serverResult);
+      if (phase === "blocked" && (serverResult === "conflict" || previous?.serverResult === "conflict")) {
+        next.serverResult = "conflict";
+      } else if (phase === "blocked" && (serverResult === "rejected" || previous?.serverResult === "rejected")) {
+        next.serverResult = "rejected";
+      }
+      if (previous && !matches(previous.scope, next.scope)) throw Error("draft_binding_changed");
+      if (previous && previous.phase !== "editing" && serverResult !== "rejected") {
+        if (phase === "editing" || JSON.stringify(fieldValues(previous.values)) !== JSON.stringify(next.values)) {
+          throw Error("submitted_snapshot_is_immutable");
+        }
+      }
       return write(next);
     }
 
@@ -163,20 +148,9 @@
       return records.sort((left, right) => right.updatedAt - left.updatedAt);
     }
 
-    function isVerifiedMultilineConflictMatch(record, verifiedSerializedValues) {
-      return typeof verifiedSerializedValues === "string" &&
-        verifiedSerializedValues.length > 0 &&
-        typeof record.values.note === "string" &&
-        /[\r\n]/.test(record.values.note) &&
-        JSON.stringify(fieldValues(record.values)) === verifiedSerializedValues;
-    }
-
-    function acknowledge(ack, continuedValues, verifiedSerializedValues) {
+    function acknowledge(ack, continuedValues) {
       const record = read(ack.clientRef);
-      if (!record || !matches(record.scope, scopeValue(ack.scope))) return false;
-      if (record.serverResult === "conflict" && !isVerifiedMultilineConflictMatch(record, verifiedSerializedValues)) {
-        return false;
-      }
+      if (!record || record.serverResult === "conflict" || !matches(record.scope, scopeValue(ack.scope))) return false;
       if (continuedValues === undefined) window.localStorage.removeItem(key(ack.clientRef));
       else {
         const next = {...record, phase: "editing", values: fieldValues(continuedValues), updatedAt: Date.now()};
@@ -229,7 +203,6 @@
     legacyMissing: ["home_currency_code", "return_to", "return_recurring_public_id", "return_month", "return_payment_expense_id"],
     optionalFields: ["time_precision", "calendar_revision", "user_local_date", "source_timezone",
       "source_utc_offset_seconds", "accounting_date", "original_file", "funding_json", "category_choice",
-      "category_manual",
       "return_filter", "return_page", "return_tag", "return_query", "return_category", "return_home_currency_code", "return_payment_month"],
   });
 })(window);

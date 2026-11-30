@@ -19163,11 +19163,6 @@
             "title": "Category",
             "type": "string"
           },
-          "category_one_off": {
-            "default": false,
-            "title": "Category One Off",
-            "type": "boolean"
-          },
           "category_suggestion": {
             "anyOf": [
               {

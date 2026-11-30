@@ -131,9 +131,9 @@
   '/web/duplicates': 'inbox',
   '/web/library': 'transactions',
   '/web/categories': 'transactions',
-  '/web/merchants': 'transactions',
   '/web/tags': 'transactions',
   '/web/rules': 'transactions',
+  '/web/merchants': 'transactions',
   '/web/recycle-bin': 'transactions',
 } %}
 {# 模板声明优先于路径表；不要用命令 POST 的 URL 猜测正文域。 #}
@@ -311,7 +311,6 @@
       {% endif %}
       {% if manual_draft_ack %}
       <span hidden data-manual-draft-ack="{{ manual_draft_ack | tojson | forceescape }}"></span>
-      {% if manual_receipt_check is defined and manual_receipt_check %}<span hidden data-manual-receipt-check="{{ manual_receipt_check | tojson | forceescape }}"></span>{% endif %}
       <p hidden data-manual-draft-ack-status role="status" class="product-feedback"></p>
       <a hidden data-manual-original-continue class="product-button product-button--primary">继续添加所选原件 <span aria-hidden="true">→</span></a>
       {% endif %}

@@ -182,6 +182,7 @@ private fun pendingExpenseQueueActions(
     onConfirm = viewModel::confirm,
     onReject = viewModel::reject,
     onKeepDuplicate = viewModel::markNotDuplicate,
+    onEditScoped = { expense, scopedIds -> navController.openExpense(expense.id, batchIds = scopedIds) },
 )
 
 private fun pendingReviewFlowActions(viewModel: PendingViewModel): PendingReviewFlowActions =

@@ -483,18 +483,26 @@ internal class LedgerFakeDao : ExpenseDao, com.ticketbox.data.local.ExpenseFactQ
         MutableStateFlow(emptyList())
     override suspend fun getConfirmedStreamOffsets(ledgerId: String): List<ExpenseOffsetStreamEntity> = emptyList()
     override suspend fun getConfirmed(ledgerId: String): List<ExpenseEntity> = map.values.filter { it.ledgerId == ledgerId }
-    override fun observeNextPendingId(
+    override fun observeNextUnfilteredPendingId(ledgerId: String, confirmedId: Long) =
+        kotlinx.coroutines.flow.flow {
+            emit(
+                getPending(ledgerId)
+                    .sortedWith(compareByDescending<ExpenseEntity> { it.createdAt }.thenByDescending { it.serverId })
+                    .mapNotNull { it.serverId }
+                    .firstOrNull { it != confirmedId },
+            )
+        }
+
+    override fun observeBestPendingInChunk(
         ledgerId: String,
         confirmedId: Long,
-        filterByBatch: Boolean,
-        batchIds: List<Long>,
+        batchChunk: List<Long>,
     ) = kotlinx.coroutines.flow.flow {
-        val allowed = if (filterByBatch) batchIds.toSet() else null
-        emit(
-            getPending(ledgerId)
-                .mapNotNull { it.serverId }
-                .firstOrNull { it != confirmedId && (allowed == null || it in allowed) },
-        )
+        val allowed = batchChunk.toSet()
+        val best = getPending(ledgerId)
+            .sortedWith(compareByDescending<ExpenseEntity> { it.createdAt }.thenByDescending { it.serverId })
+            .firstOrNull { it.serverId != null && it.serverId != confirmedId && it.serverId in allowed }
+        emit(best?.serverId?.let { com.ticketbox.data.local.PendingQueueCandidate(it, best.createdAt) })
     }
 
     override suspend fun getPending(ledgerId: String): List<ExpenseEntity> =

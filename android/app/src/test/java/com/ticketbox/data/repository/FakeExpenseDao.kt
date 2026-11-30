@@ -73,18 +73,20 @@ internal class FakeExpenseDao(
             .sortedByDescending { it.expenseTime ?: it.confirmedAt ?: it.createdAt }
     }
 
-    override fun observeNextPendingId(
+    override fun observeNextUnfilteredPendingId(ledgerId: String, confirmedId: Long) =
+        kotlinx.coroutines.flow.flow {
+            emit(getPending(ledgerId).mapNotNull { it.serverId }.firstOrNull { it != confirmedId })
+        }
+
+    override fun observeBestPendingInChunk(
         ledgerId: String,
         confirmedId: Long,
-        filterByBatch: Boolean,
-        batchIds: List<Long>,
+        batchChunk: List<Long>,
     ) = kotlinx.coroutines.flow.flow {
-        val allowed = if (filterByBatch) batchIds.toSet() else null
-        emit(
-            getPending(ledgerId)
-                .mapNotNull { it.serverId }
-                .firstOrNull { it != confirmedId && (allowed == null || it in allowed) },
-        )
+        val allowed = batchChunk.toSet()
+        val best = getPending(ledgerId)
+            .firstOrNull { it.serverId != null && it.serverId != confirmedId && it.serverId in allowed }
+        emit(best?.serverId?.let { com.ticketbox.data.local.PendingQueueCandidate(it, best.createdAt) })
     }
 
     override suspend fun getPending(ledgerId: String): List<ExpenseEntity> {

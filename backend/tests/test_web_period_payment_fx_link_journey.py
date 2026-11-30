@@ -69,11 +69,11 @@ def test_illegal_recurring_currency_opens_manual_choice_without_guessing_home(mo
     from types import SimpleNamespace
 
     from app.routes._web_expense_return_context import ExpenseReturnContext
-    from app.routes._web_manual_continue import recurring_commitment_values
+    from app.routes.web_expense_create import _recurring_commitment_values
 
     item = SimpleNamespace(merchant_name="旧订阅", home_currency_code="ZZZ", baseline_amount_cents=2000)
-    monkeypatch.setattr("app.routes._web_manual_continue.get_recurring_item", lambda *args, **kwargs: item)
-    values = recurring_commitment_values(
+    monkeypatch.setattr("app.routes.web_expense_create.get_recurring_item", lambda *args, **kwargs: item)
+    values = _recurring_commitment_values(
         object(),
         "owner",
         ExpenseReturnContext(return_to="recurring_occurrence", return_recurring_public_id="series-1"),
@@ -87,7 +87,7 @@ def test_unknown_recurring_currency_requires_explicit_choice_then_posts_pending(
 ) -> None:
     from types import SimpleNamespace
 
-    from app.routes import _web_manual_continue as manual_continue_route
+    from app.routes import web_expense_create as create_route
     from app.services.recurring_service import get_recurring_item as real_get_recurring_item
 
     browser = installed_web.browser
@@ -115,7 +115,7 @@ def test_unknown_recurring_currency_requires_explicit_choice_then_posts_pending(
             baseline_amount_cents=item.baseline_amount_cents,
         )
 
-    monkeypatch.setattr(manual_continue_route, "get_recurring_item", unknown_item)
+    monkeypatch.setattr(create_route, "get_recurring_item", unknown_item)
     href = (
         f"/web/expenses/new?ledger_id={ledger_id}"
         f"&return_to=recurring_occurrence&return_recurring_public_id={series_id}"

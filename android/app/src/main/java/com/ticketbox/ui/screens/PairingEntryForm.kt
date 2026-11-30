@@ -18,48 +18,63 @@ internal class PairingEntryForm(private val config: ServerUrlEntryConfig) {
         private set
     var invalid by mutableStateOf(false)
         private set
-    val complete get() = serverUrl.isNotBlank() && pairingCode.length == 8
+    val complete get() = !invalid && serverUrl.isNotBlank() && pairingCode.length == 8
 
-    fun scan(raw: String) = apply(parsePairingQrLink(raw))
-
-    fun paste(raw: String) {
-        val parsed = parsePairingHandoffInput(raw, serverUrl)
+    private fun accept(parsed: PairingQrLink?) {
+        val allowAnyOrigin = config.showInput && serverUrl.isBlank()
         val current = runCatching { validateServerUrlInput(serverUrl) }.getOrNull()
-        apply(parsed?.takeIf { config.showInput || it.serverUrl == current })
+        apply(parsed?.takeIf { allowAnyOrigin || (current != null && it.serverUrl == current) })
     }
 
+    fun scan(raw: String) = accept(parsePairingQrLink(raw))
+
+    fun paste(raw: String) = accept(parsePairingHandoffInput(raw, serverUrl))
+
     fun changeUrl(raw: String) {
-        if (parsePairingQrLink(raw) != null) paste(raw) else {
+        if (parsePairingQrLink(raw) != null || '\n' in raw || ' ' in raw.trim()) {
+            paste(raw)
+        } else {
+            val normalized = runCatching { validateServerUrlInput(raw) }.getOrNull()
+            val boundOrigin = origin
             serverUrl = raw
-            origin = null
+            if (boundOrigin != null && normalized != boundOrigin) {
+                pairingCode = ""
+                origin = null
+            }
             invalid = false
         }
     }
 
     fun changeCode(raw: String) {
-        if ("://" in raw) paste(raw) else {
-            pairingCode = raw.filter(Char::isDigit).take(8)
+        if (pairingCode.length == 8 && raw.length == 9 && raw.startsWith(pairingCode) && raw.last().isDigit()) return
+        if (MANUAL_DIGITS.matches(raw)) {
+            pairingCode = raw.filter(Char::isDigit)
             origin = null
             invalid = false
+        } else {
+            paste(raw)
         }
     }
 
     private fun apply(link: PairingQrLink?) {
         invalid = link == null
-        origin = link?.serverUrl
         if (link != null) {
+            origin = link.serverUrl
             serverUrl = link.serverUrl
             pairingCode = link.pairingCode
         }
     }
 
     companion object {
+        private val MANUAL_DIGITS = Regex("""[0-9]{0,8}|[0-9]{4}[ \t][0-9]{1,4}""")
+
         fun saver(config: ServerUrlEntryConfig) = listSaver<PairingEntryForm, String>(
-            save = { listOf(it.serverUrl, it.pairingCode, it.origin.orEmpty()) },
+            save = { listOf(it.serverUrl, it.pairingCode, it.origin.orEmpty(), it.invalid.toString()) },
             restore = { PairingEntryForm(config).apply {
                 serverUrl = it[0]
                 pairingCode = it[1]
                 origin = it[2].ifEmpty { null }
+                invalid = it.getOrNull(3)?.toBooleanStrictOrNull() == true
             } },
         )
     }

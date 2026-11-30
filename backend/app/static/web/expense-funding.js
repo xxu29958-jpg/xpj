@@ -40,6 +40,7 @@
         delete part.legacy_unconfirmed_account_amount;
       } else if (accountCurrencyChanged || expenseCurrencyChanged) {
         part.account_amount = "";
+        delete part.tracks_total;
         delete part.account_amount_explicit;
         delete part.legacy_unconfirmed_account_amount;
       } else if (part.account_amount_explicit !== true && part.account_amount) {
@@ -75,7 +76,13 @@
       choice.addEventListener("change", () => {
         const selected = accounts.find(a => a.public_id === choice.value);
         Object.assign(part, {account_public_id: choice.value, account_row_version: selected?.row_version || 0, account_name: selected?.name || ""});
-        if (parts.length === 1 && !part.expense_amount && total()) part.expense_amount = total();
+        if (parts.length === 1 && part.tracks_total !== false && !part.expense_amount) {
+          if (total()) part.expense_amount = total();
+          if (selected && selected.currency_code === currency()) part.tracks_total = true;
+          else delete part.tracks_total;
+        } else if (!selected || selected.currency_code !== currency()) {
+          delete part.tracks_total;
+        }
         reconcilePartAmounts(part, currency(), selected?.currency_code || "");
         lastSyncedTotal = total();
         save(); render();
@@ -84,6 +91,7 @@
     }
     function handleAmountInput(part, key, rawVal) {
       part[key] = rawVal;
+      part.tracks_total = false;
       if (key === "account_amount") {
         if (rawVal.trim() !== "") {
           part.account_amount_explicit = true;
@@ -120,6 +128,16 @@
     }
     function render() {
       holder.replaceChildren();
+      const summaryEl = editor.closest?.("details")?.querySelector?.("[data-funding-summary]");
+      if (summaryEl) {
+        if (parts.length === 1 && parts[0].account_public_id) {
+          const acct = accounts.find(a => a.public_id === parts[0].account_public_id);
+          const name = acct?.name || parts[0].account_name || "已选账户";
+          const code = acct?.currency_code || parts[0].account_currency || "";
+          summaryEl.textContent = "已选择：" + name + (code ? " · " + code : "");
+        } else if (parts.length > 1) summaryEl.textContent = `已选择 ${parts.length} 项付款`;
+        else summaryEl.textContent = "可选，支持分开付款";
+      }
       const expenseCaption = refund ? "原币退款组成（" : "抵付消费金额（";
       const accountCaption = refund ? "实际退入 / 抵扣（" : "实际扣款 / 信用使用（";
       parts.forEach(part => {
@@ -146,7 +164,8 @@
       const nextTotal = total(), nextCurrency = currency();
       let changed = false, currencyChanged = false;
       parts.forEach(part => {
-        const tracksTotal = parts.length === 1 && (part.expense_amount === "" || part.expense_amount === lastSyncedTotal);
+        const tracksTotal = parts.length === 1 && part.tracks_total !== false &&
+          (part.expense_amount === "" ? part.tracks_total === true : part.expense_amount === lastSyncedTotal);
         if (tracksTotal && part.expense_amount !== nextTotal) { part.expense_amount = nextTotal; changed = true; }
         if (reconcilePartAmounts(part, nextCurrency)) { currencyChanged = true; changed = true; }
         else if (tracksTotal && part.account_currency === part.expense_currency) { part.account_amount = nextTotal; changed = true; }

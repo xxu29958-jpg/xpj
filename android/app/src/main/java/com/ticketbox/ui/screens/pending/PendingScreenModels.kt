@@ -117,6 +117,7 @@ data class PendingExpenseQueueActions(
     val onConfirm: (Expense) -> Unit,
     val onReject: (Expense) -> Unit,
     val onKeepDuplicate: (Expense) -> Unit,
+    val onEditScoped: (Expense, List<Long>) -> Unit = { expense, _ -> onEdit(expense) },
 )
 
 data class PendingQuickFixEntryActions(
