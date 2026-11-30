@@ -15,15 +15,23 @@ from app.middleware.csrf import CSRF_COOKIE_NAME
 from app.models import AccountMovement, BackgroundTask, Expense, FinancialAccount
 from app.routes.web_auth import PAIRING_ATTEMPT_COOKIE_NAME, SESSION_COOKIE_NAME
 from app.services import owner_console_service as owner_svc
+from app.services.category_preference_service import ensure_category_preference_for_name
 from app.services.currency_binding_service import resolve_write_capability
+from app.services.duplicate_service import mark_duplicate_status
 from app.services.expense_accounting_time_service import refresh_legacy_expense_time
-from app.services.expense_service._enrich import _apply_enrichment, _PreparedEnrichment
+from app.services.expense_service._enrich import (
+    _apply_enrichment,
+    _enrichment_occ_snapshot,
+    _PreparedEnrichment,
+)
 from app.services.funds_query import account_balance
 from app.services.ocr_service._apply import (
     _apply_ocr_home_snapshot,
     _expense_ocr_materialization_money_context,
 )
 from app.services.ocr_service._models import OcrExtraction, OcrResult, OcrRun
+from app.services.receipt_item_service import replace_ocr_draft_items
+from app.services.receipt_parse_service import ParsedReceiptItem
 from app.services.time_service import now_utc
 from tests._journey_test_support import (
     DB_MARKS,
@@ -169,11 +177,11 @@ def test_j3_continue_carries_single_account_and_refuses_cleared_funding_amount(j
 def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_conflict(journey: Journey, browser_page: BrowserPage) -> None:
     now = now_utc().replace(microsecond=0)
     same_text = "便利蜂\n合计 ¥12.80"
-    diff_base_text = "便利蜂\n合计 ¥18.50"
     changed_items_text = "便利蜂\n可颂 10.00\n生椰 8.50\n合计 18.50"
     actor_id = journey.installed.installation_account_id
     with SessionLocal() as db:
         resolve_write_capability(db)
+        ensure_category_preference_for_name(db, tenant_id=journey.ledger, name="购物")
         exp_same = Expense(
             tenant_id=journey.ledger, merchant="便利蜂", category="购物", amount_cents=1280,
             original_amount_minor=1280, original_currency_code="CNY", home_currency_code="CNY",
@@ -183,7 +191,7 @@ def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_confl
         exp_item_diff = Expense(
             tenant_id=journey.ledger, merchant="便利蜂", category="购物", amount_cents=1850,
             original_amount_minor=1850, original_currency_code="CNY", home_currency_code="CNY",
-            fx_status="ready", source="拍照上传", raw_text=diff_base_text, confidence=0.95,
+            fx_status="ready", source="拍照上传", raw_text=changed_items_text, confidence=0.95,
             ocr_draft_fields="[]", status="pending", row_version=1, created_at=now - timedelta(minutes=1), expense_time=now,
         )
         for row in (exp_same, exp_item_diff):
@@ -191,6 +199,11 @@ def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_confl
             _apply_ocr_home_snapshot(row, _expense_ocr_materialization_money_context(row))
         db.add_all([exp_same, exp_item_diff])
         db.flush()
+        replace_ocr_draft_items(db, exp_item_diff, (ParsedReceiptItem(kind="product", name="旧商品", amount_cents=1850),))
+        mark_duplicate_status(db, exp_same)
+        mark_duplicate_status(db, exp_item_diff)
+        db.flush()
+        before_header, before_items = _enrichment_occ_snapshot(exp_item_diff, db)
         t_same = BackgroundTask(
             public_id=uuid4().hex, tenant_id=journey.ledger, task_type="expense_enrichment",
             status="running", source_expense_id=exp_same.id, initiated_by_account_id=actor_id,
@@ -211,17 +224,23 @@ def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_confl
     run_same = OcrRun(extractions=(OcrExtraction("rapidocr", "v1", OcrResult(raw_text=same_text, amount_cents=1280, merchant="便利蜂", category="购物", confidence=0.95)),), notice=None)
     run_diff = OcrRun(extractions=(OcrExtraction("rapidocr", "v1", OcrResult(raw_text=changed_items_text, amount_cents=1850, merchant="便利蜂", category="购物", confidence=0.95)),), notice=None)
     assert _apply_enrichment(same_id, journey.ledger, "Asia/Shanghai", _PreparedEnrichment(1, None, None, False, run_same), None, None, same_tid).outcome == "no_result"
-    assert _apply_enrichment(diff_id, journey.ledger, "Asia/Shanghai", _PreparedEnrichment(1, None, None, False, run_diff), None, None, diff_tid).row_version == 2
+    res_diff = _apply_enrichment(diff_id, journey.ledger, "Asia/Shanghai", _PreparedEnrichment(1, None, None, False, run_diff), None, None, diff_tid)
+    assert res_diff.outcome == "updated" and res_diff.row_version == 2
     with SessionLocal() as db:
+        after_header, after_items = _enrichment_occ_snapshot(db.get(Expense, diff_id), db)
+        assert after_header == before_header
+        assert [r[2] for r in before_items] == ["旧商品"] and [r[2] for r in after_items] == ["可颂", "生椰"]
         db.get(BackgroundTask, same_tid).status = "completed"
         db.get(BackgroundTask, diff_tid).status = "completed"
         db.commit()
 
-    # Zero-diff OCR confirms cleanly (303), while changed-items OCR enforces 409 OCC:
+    # Zero-diff OCR confirms cleanly (303), while item-only OCR diff enforces 409 OCC and stays pending:
     ok_resp = journey.post(f"/web/expenses/{same_id}/confirm", {**hidden(edit_same), "expected_row_version": "1", "save_before_confirm": "0", "idempotency_key": str(uuid4()), "return_to": "pending"})
     assert ok_resp.status_code == 303
     occ_resp = journey.post(f"/web/expenses/{diff_id}/confirm", {**hidden(edit_diff), "expected_row_version": "1", "save_before_confirm": "0", "idempotency_key": str(uuid4()), "return_to": "pending"})
     assert occ_resp.status_code == 409
+    with SessionLocal() as db:
+        assert db.get(Expense, diff_id).status == "pending"
 
     # J5b in real Edge: lost-ACK submitted draft auto-reconciles on reopen, while a conflicting reuse stays blocked:
     browser_page.open_form(ledger_id=journey.ledger)
@@ -237,14 +256,43 @@ def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_confl
     browser_page.wait(f'!window.TicketboxManualDrafts.read({json.dumps(ref)}) && document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"')
     assert browser_page.js('!document.querySelector("[data-manual-saved-banner]").hidden') is True
 
-    # Seed conflicting 22.00 CNY under same ref and reopen:
+    # Seed conflicting 22.00 CNY under same ref, open result BEFORE reconciliation responds, then receive response:
     browser_page.script(
         'const [ref] = args; const scope = JSON.parse(f.dataset.manualDraftScope); '
         'const base = Object.fromEntries(d.fields.filter(n => f.elements.namedItem(n)).map(n => [n, f.elements.namedItem(n).value || ""])); '
         'd.save(scope, ref, "submitted", {...base, amount_major: "22.00", currency_code: "CNY", merchant: "全家", category: "餐饮"});',
         ref,
     )
-    browser_page.goto(f"/web/confirmed?ledger_id={journey.ledger}")
+    hook = browser_page.page.request(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {"source": (
+            "const _origFetch = window.fetch.bind(window);"
+            "window.__reconcileGate = new Promise(r => { window.__releaseReconcile = r; });"
+            "window.fetch = async (u, init) => {"
+            "  if (String(u).endsWith('/web/expenses/new/result') && init?.method === 'POST') {"
+            "    window.__reconcileRequested = true; await window.__reconcileGate;"
+            "  }"
+            "  return _origFetch(u, init);"
+            "};"
+        )},
+    )["identifier"]
+    try:
+        browser_page.goto(f"/web/confirmed?ledger_id={journey.ledger}")
+        browser_page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
+        browser_page.wait('window.__reconcileRequested === true && !document.querySelector("[data-manual-result]").hidden')
+        result_href = browser_page.js('document.querySelector("[data-manual-result]").getAttribute("href")')
+        browser_page.goto(result_href)
+        browser_page.wait("window.__reconcileRequested === true")
+        assert browser_page.js('document.querySelector("[data-manual-draft-ack]")') is None
+        assert browser_page.js('document.querySelector("[data-manual-result-heading]").textContent') != "这笔记录，已保存"
+        browser_page.js("window.__releaseReconcile(); true")
+        browser_page.wait('document.querySelector("[data-manual-result-heading]")?.textContent === "这份草稿与已保存回执不一致，尚未保存"')
+        assert browser_page.js('document.querySelector("[data-manual-draft-ack]")') is None
+        assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.values.amount_major') == "22.00"
+        assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.serverResult') == "conflict"
+    finally:
+        browser_page.page.request("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook})
+
     browser_page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
     browser_page.wait('document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "blocked"')
     assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.values.amount_major') == "22.00"

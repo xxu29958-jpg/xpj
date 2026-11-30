@@ -134,7 +134,10 @@ def fresh_manual_time_form(db: Session, selected_id: str) -> dict | None:
 
 
 def wants_inline_manual_continue(request: Request) -> bool:
-    return request.headers.get("x-ticketbox-manual-continue") == "1"
+    if request.headers.get("x-ticketbox-manual-continue") == "1":
+        return True
+    accept = request.headers.get("accept", "").casefold()
+    return "application/json" in accept and "text/html" not in accept
 
 
 def post_create_return_fields(return_context: ExpenseReturnContext, created) -> dict[str, str]:

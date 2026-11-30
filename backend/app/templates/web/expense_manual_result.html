@@ -5,16 +5,18 @@
 {% block title %}保存结果 — 小票夹{% endblock %}
 {% block content %}
 {% set _conflict = receipt_conflict|default(false) %}
-<section class="expense-confirmation" data-manual-result-surface>
+{% set _verify = receipt_verify|default(false) %}
+<section class="expense-confirmation" data-manual-result-surface
+  data-original-href="{{ manual_original_href|default('') }}"
+  data-settled-href="{{ manual_settled_href|default('') }}"
+  data-settled-label="{{ manual_settled_label|default('返回流水') }}">
   {% if receipt %}
   <div class="expense-confirmation-heading" role="status">
-    <span class="expense-confirmation-mark"{% if _conflict %} hidden{% endif %}><svg width="36" height="36" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#check"/></svg></span>
-    <h1 data-manual-result-heading>{{ '这份草稿与已保存回执不一致，尚未保存' if _conflict else '这笔记录，已保存' }}</h1>
+    <span class="expense-confirmation-mark"{% if _conflict or _verify %} hidden{% endif %}><svg width="36" height="36" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#check"/></svg></span>
+    <h1 data-manual-result-heading>{{ '这份草稿与已保存回执不一致，尚未保存' if _conflict else ('正在核对草稿与保存回执…' if _verify else '这笔记录，已保存') }}</h1>
     <p>{{ receipt.merchant or '未填写商家' }} · {{ selected_ledger_name }}</p>
   </div>
-  {% if _conflict %}
-  <p role="status" class="product-feedback product-feedback--warning">当前浏览器草稿与该提交编号首次保存的命令不一致，原输入仍保留在此浏览器。请返回原稿核对，或另记一笔。</p>
-  {% endif %}
+  <p data-manual-result-warning role="status" class="product-feedback product-feedback--warning"{% if not _conflict %} hidden{% endif %}>当前浏览器草稿与该提交编号首次保存的命令不一致，原输入仍保留在此浏览器。请返回原稿核对，或另记一笔。</p>
   <div class="product-surface">
     <p>{{ '创建时已入账' if receipt.status == 'confirmed' else '创建时待核对，尚未入账' }}</p>
     {% if receipt_amount is not none %}
@@ -37,7 +39,7 @@
   </a>
   {% endif %}
   <div class="expense-confirmation-actions">
-    <a data-manual-result-primary-action class="product-button product-button--primary" href="{{ task_return_href }}">{{ '返回原稿' if (not receipt or _conflict) else '完成并返回' }}</a>
+    <a data-manual-result-primary-action class="product-button product-button--primary" href="{{ task_return_href }}">{{ '返回原稿' if (not receipt or _conflict or _verify) else '完成并返回' }}</a>
   </div>
 </section>
 {% endblock %}

@@ -41,6 +41,7 @@ _CLIENT_HEADER_ALLOWLIST = {
     "if-none-match",
     "if-modified-since",
     "range",
+    "x-ticketbox-manual-continue",
 }
 _COOKIE_ALLOWLIST = {"xpj_csrf_seed", "ui_theme"}
 

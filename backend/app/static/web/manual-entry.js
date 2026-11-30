@@ -193,7 +193,7 @@
       href.hash = "";
       href.searchParams.set("client_ref", record.clientRef);
       href.searchParams.set("draft_scope", JSON.stringify(record.scope));
-      if (record.serverResult === "conflict") href.searchParams.set("conflict", "1");
+      href.searchParams.set(record.serverResult === "conflict" ? "conflict" : "verify", "1");
       result.href = href.href;
     }
     const heading = document.querySelector("[data-manual-heading]");

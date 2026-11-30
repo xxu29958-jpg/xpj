@@ -200,9 +200,10 @@
      executed earlier in document order. Keep echarts first within a page's block
      (the chart modules reference the global ``echarts``). #}
   {% block page_scripts %}{% endblock %}
-  {% if manual_draft_ack %}
+  {% set _draft_handoff = manual_draft_ack or manual_draft_verify|default(none) %}
+  {% if _draft_handoff %}
   <script defer src="/static/web/manual-drafts.js?v={{ asset_version }}"></script>
-  <script defer data-upload-max-bytes="{{ manual_draft_ack.uploadMaxBytes }}" src="/static/web/manual-draft-files.js?v={{ asset_version }}"></script>
+  <script defer data-upload-max-bytes="{{ _draft_handoff.uploadMaxBytes }}" src="/static/web/manual-draft-files.js?v={{ asset_version }}"></script>
   <script defer src="/static/web/attachment-drafts.js?v={{ asset_version }}"></script>
   <script defer src="/static/web/manual-original.js?v={{ asset_version }}"></script>
   <script defer src="/static/web/manual-draft-ack.js?v={{ asset_version }}"></script>
@@ -309,8 +310,8 @@
         <a href="{{ accounting_date_review_href|default('/web/confirmed?ledger_id=' ~ selected_ledger_id ~ '&filter=missing_accounting_date') }}">查看并核对日期</a>
       </div>
       {% endif %}
-      {% if manual_draft_ack %}
-      <span hidden data-manual-draft-ack="{{ manual_draft_ack | tojson | forceescape }}"></span>
+      {% if _draft_handoff %}
+      <span hidden {% if manual_draft_ack %}data-manual-draft-ack="{{ manual_draft_ack | tojson | forceescape }}"{% else %}data-manual-draft-verify="{{ manual_draft_verify | tojson | forceescape }}"{% endif %}></span>
       <p hidden data-manual-draft-ack-status role="status" class="product-feedback"></p>
       <a hidden data-manual-original-continue class="product-button product-button--primary">继续添加所选原件 <span aria-hidden="true">→</span></a>
       {% endif %}

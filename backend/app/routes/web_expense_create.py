@@ -78,12 +78,23 @@ from app.tenants import AuthContext
 router = APIRouter(prefix="/web/expenses", tags=["web"])
 
 
+def _receipt_display_fields(receipt) -> dict:
+    if receipt is None:
+        return {"receipt_amount": None, "receipt_original": None, "receipt_date": None}
+    return {
+        "receipt_amount": minor_amount_label(receipt.amount_cents, receipt.home_currency) if receipt.amount_cents is not None else None,
+        "receipt_original": minor_amount_label(receipt.original_amount_minor, receipt.original_currency_code) if receipt.original_amount_minor is not None else None,
+        "receipt_date": receipt.accounting_time.accounting_date if receipt.accounting_time else None,
+    }
+
+
 @router.get("/new/result", response_class=HTMLResponse, include_in_schema=False)
 def web_manual_expense_result(
     request: Request,
     client_ref: str = Query(pattern="^[0-9a-f]{32}$"),
     draft_scope: str = Query(),
     conflict: str = Query(default=""),
+    verify: str = Query(default=""),
     ledger_id: str | None = None,
     return_context: ExpenseReturnContext = Depends(expense_return_query_context),
     _local: None = LocalOnly,
@@ -95,20 +106,28 @@ def web_manual_expense_result(
     receipt = read_manual_creation_receipt(db, tenant_id=selected_id, device_id=auth.device_id, client_ref=client_ref)
     current = resolve_expense(db, selected_id, f"local:{client_ref}", device_id=auth.device_id)
     is_conflict = conflict == "1"
+    has_receipt = receipt is not None and not is_conflict
+    is_verify = has_receipt and verify == "1"
+    settled = has_receipt and not is_verify
     origin = return_context.as_kwargs()
     original_href = flow_href("/web/expenses/new", ledger_id=selected_id, **origin) + "#manual-" + client_ref
-    settled = bool(receipt) and not is_conflict
+    settled_href = return_href(ledger_id=selected_id, default_path="/web/confirmed", **origin)
+    settled_label = return_label(return_context.return_to, default="返回流水")
+    ack_payload = manual_creation_ack(json.loads(draft_scope), client_ref, receipt) if has_receipt else None
     context = _base_ctx(request, db=db, options=options, selected_ledger_id=selected_id, page_title="保存结果")
     context.update({
         "receipt": receipt,
         "receipt_conflict": is_conflict,
-        "receipt_amount": minor_amount_label(receipt.amount_cents, receipt.home_currency) if receipt and receipt.amount_cents is not None else None,
-        "receipt_original": minor_amount_label(receipt.original_amount_minor, receipt.original_currency_code) if receipt and receipt.original_amount_minor is not None else None,
-        "receipt_date": receipt.accounting_time.accounting_date if receipt and receipt.accounting_time else None,
-        "manual_draft_ack": manual_creation_ack(json.loads(draft_scope), client_ref, receipt) if settled else None,
+        "receipt_verify": is_verify,
+        **_receipt_display_fields(receipt),
+        "manual_draft_ack": ack_payload if settled else None,
+        "manual_draft_verify": ack_payload if is_verify else None,
+        "manual_original_href": original_href,
+        "manual_settled_href": settled_href,
+        "manual_settled_label": settled_label,
         "manual_detail_href": flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id, **origin) if current else None,
-        "task_return_href": return_href(ledger_id=selected_id, default_path="/web/confirmed", **origin) if settled else original_href,
-        "task_return_label": return_label(return_context.return_to, default="返回流水") if settled else "返回原稿",
+        "task_return_href": settled_href if settled else original_href,
+        "task_return_label": settled_label if settled else "返回原稿",
     })
     return templates.TemplateResponse(
         request=request, name="expense_manual_result.html", context=context, headers={"Cache-Control": "no-store"}
@@ -442,7 +461,7 @@ def web_manual_expense_create(
             (exc.details or {}).get("expense_id")
             if isinstance(exc, AppError) and exc.error == "manual_create_original_requires_review" else None
         )
-        if wants_inline_manual_continue(request):
+        if after_save == "continue" and wants_inline_manual_continue(request):
             return JSONResponse(
                 status_code=status_code,
                 headers={"Cache-Control": "no-store"},
