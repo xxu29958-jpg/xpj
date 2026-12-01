@@ -127,7 +127,7 @@ class ManualExpenseContinuationLockTest {
             compose.runOnIdle { assertEquals(2, submitted.size) }
 
             compose.runOnIdle { requireNotNull(accessGate).complete(Unit) }
-            compose.waitForIdle()
+            compose.waitUntil(10_000) { state.value.manualCreateResult == null }
             compose.runOnIdle {
                 assertFalse(fixture.accessBlocked)
                 assertNull(state.value.manualCreateResult)
