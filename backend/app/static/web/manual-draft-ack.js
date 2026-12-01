@@ -28,6 +28,17 @@
     }
   }
 
+  function updateContinueNavigation(href) {
+    const action = resultSurface?.querySelector("[data-manual-result-continue]");
+    if (!action) return;
+    if (!href) {
+      action.remove();
+      return;
+    }
+    action.href = href;
+    action.hidden = false;
+  }
+
   function renderResultState(conflict, settled) {
     if (!resultSurface) return;
     const mark = resultSurface.querySelector(".expense-confirmation-mark");
@@ -37,6 +48,7 @@
     if (warning) warning.hidden = !conflict;
     if (heading) heading.textContent = resultHeadingText(conflict, settled);
     updateResultNavigation(settled);
+    if (!settled) updateContinueNavigation("");
   }
 
   function buildVerifyBody(clientRef, record) {
@@ -44,6 +56,7 @@
     fd.set("client_ref", clientRef);
     fd.set("draft_scope", JSON.stringify(record.scope));
     fd.set("draft_values", JSON.stringify(record.values));
+    if (record.afterSave === "continue") fd.set("after_save", "continue");
     fd.set("csrf_token", document.querySelector('meta[name="csrf-token"]')?.content || "");
     const ledgerId = new URLSearchParams(window.location.search).get("ledger_id");
     if (ledgerId) fd.set("ledger_id", ledgerId);
@@ -67,7 +80,7 @@
       headers: {"Accept": "application/json"},
     }).catch(() => null);
     const data = resp && resp.ok ? await resp.json().catch(() => null) : null;
-    if (data?.status === "matched" && data.ack) return data.ack;
+    if (data?.status === "matched" && data.ack) return data;
     const isConflict = data?.status === "conflict";
     if (isConflict) drafts.save(record.scope, candidate.clientRef, "blocked", record.values, "conflict");
     renderResultState(isConflict, false);
@@ -77,11 +90,13 @@
   async function settleReceipt(candidate, mustVerify) {
     const record = drafts.read(candidate.clientRef);
     let ack = candidate;
+    let verified = null;
     if (resultSurface && (mustVerify || record)) {
       marker.removeAttribute("data-manual-draft-ack");
       if (record) {
-        ack = await verifyResultDraft(candidate, record);
-        if (!ack) return;
+        verified = await verifyResultDraft(candidate, record);
+        if (!verified) return;
+        ack = verified.ack;
       }
       marker.setAttribute("data-manual-draft-ack", JSON.stringify(ack));
       renderResultState(false, true);
@@ -97,6 +112,8 @@
     if (drafts.acknowledge(ack)) {
       await window.TicketboxDraftFiles.remove(drafts.key(ack.clientRef));
     }
+    // A next-entry action must not let navigation outrun an optional original's durable handoff.
+    updateContinueNavigation(verified?.continue_href || "");
   }
 
   Promise.resolve().then(function () {

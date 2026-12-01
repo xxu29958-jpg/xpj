@@ -19,7 +19,7 @@ from app.errors import AppError
 from app.routes._web_accounting_time import time_form_projection, time_form_values
 from app.routes._web_expense_return_context import ExpenseReturnContext, edit_context_params, flow_href
 from app.routes._web_funding import funding_options, parse_retained_funding
-from app.routes.web_common import _web_redirect
+from app.routes.web_common import _web_redirect, _with_ledger
 from app.services.currency_common import minor_amount_label, minor_amount_value, normalize_currency_code
 from app.services.expense_service import list_recent_merchants, read_manual_creation_receipt, resolve_expense
 from app.services.ledger_calendar_service import current_calendar
@@ -100,6 +100,50 @@ def carried_funding_json(account: dict | None, currency: str) -> str:
     return json.dumps([row], ensure_ascii=False, separators=(",", ":"))
 
 
+def _manual_continue_projection(
+    db: Session,
+    auth: AuthContext,
+    values: dict,
+) -> tuple[dict[str, str], list[dict], dict | None]:
+    accounts = funding_options(db, auth)
+    currency = normalize_currency_code(str(values.get("currency_code") or ""))
+    merchant = str(values.get("merchant") or "").strip()
+    category = (
+        "其他"
+        if values.get("category_choice") == "one_off"
+        else (str(values.get("category") or "").strip() or "其他")
+    )
+    account = _single_saved_account(str(values.get("funding_json") or "[]"), accounts)
+    return (
+        {
+            "currency_code": currency,
+            "merchant": merchant,
+            "category": category,
+            "carried_funding_json": carried_funding_json(account, currency),
+        },
+        accounts,
+        account,
+    )
+
+
+def _manual_continue_query(
+    *,
+    return_fields: dict[str, str],
+    projection: dict[str, str],
+    account: dict | None,
+) -> dict[str, str]:
+    query = {
+        **return_fields,
+        "carried_currency": projection["currency_code"],
+        "carried_category": projection["category"],
+    }
+    if projection["merchant"]:
+        query["carried_merchant"] = projection["merchant"][:255]
+    if account is not None:
+        query["carried_account"] = account["public_id"]
+    return query
+
+
 def initial_manual_form_values(
     request: Request,
     db: Session,
@@ -158,18 +202,13 @@ def manual_continue_response(
     values: dict[str, str],
     return_fields: dict[str, str],
 ) -> Response:
-    accounts = funding_options(db, auth)
-    currency = normalize_currency_code(values["currency_code"])
-    merchant = (values.get("merchant") or "").strip()
-    category = "其他" if values.get("category_choice") == "one_off" else ((values.get("category") or "").strip() or "其他")
-    account = _single_saved_account(values.get("funding_json", "[]"), accounts)
+    projection, accounts, account = _manual_continue_projection(db, auth, values)
     if not wants_inline_manual_continue(request):
-        query = {**return_fields, "carried_currency": currency, "carried_category": category}
-        if merchant:
-            query["carried_merchant"] = merchant[:255]
-        if account is not None:
-            query["carried_account"] = account["public_id"]
-        return _web_redirect("/web/expenses/new", selected_id, **query)
+        return _web_redirect(
+            "/web/expenses/new",
+            selected_id,
+            **_manual_continue_query(return_fields=return_fields, projection=projection, account=account),
+        )
     ref = client_ref.strip()
     receipt = read_manual_creation_receipt(db, tenant_id=selected_id, device_id=auth.device_id, client_ref=ref)
     ack = manual_creation_ack(manual_draft_scope(db, auth), ref, receipt) if receipt else None
@@ -181,10 +220,7 @@ def manual_continue_response(
         content={
             "ack": ack,
             "next_client_ref": uuid4().hex,
-            "currency_code": currency,
-            "merchant": merchant,
-            "category": category,
-            "carried_funding_json": carried_funding_json(account, currency),
+            **projection,
             "spent_at": tf["wall_time"] if tf else "",
             "time_form": tf,
             "funding_accounts": accounts,
@@ -223,14 +259,16 @@ def reconcile_manual_result(
         return JSONResponse({"status": "conflict"}, headers={"Cache-Control": "no-store"})
     if not matches_manual_request_fingerprint(payload, stored_fp):
         return JSONResponse({"status": "conflict"}, headers={"Cache-Control": "no-store"})
-    continued_values = {}
-    if continue_entry:
-        continued_values = {
-            "currency_code": normalize_currency_code(str(raw_values.get("currency_code") or "")),
-            "merchant": str(raw_values.get("merchant") or "").strip(),
-        }
     current = resolve_expense(db, selected_id, f"local:{client_ref}", device_id=auth.device_id)
     detail_href = flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id, **origin) if current else None
+    continued_values = {}
+    if continue_entry:
+        continued_values, _, account = _manual_continue_projection(db, auth, raw_values)
+        return_fields = post_create_return_fields(ExpenseReturnContext(**origin), receipt)
+        continued_values["continue_href"] = _with_ledger(
+            "/web/expenses/new", selected_id,
+            **_manual_continue_query(return_fields=return_fields, projection=continued_values, account=account),
+        )
     tf = fresh_manual_time_form(db, selected_id)
     label = minor_amount_label(receipt.original_amount_minor, receipt.original_currency_code)
     return JSONResponse(

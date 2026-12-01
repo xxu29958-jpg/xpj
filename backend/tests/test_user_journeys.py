@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date, timedelta
+from decimal import Decimal
 from html import unescape
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ from starlette.responses import PlainTextResponse
 from app.database import SessionLocal
 from app.main import app
 from app.middleware.csrf import CSRF_COOKIE_NAME
-from app.models import AccountMovement, BackgroundTask, Expense, FinancialAccount
+from app.models import AccountMovement, BackgroundTask, ExchangeRate, Expense, FinancialAccount
 from app.routes.web_auth import PAIRING_ATTEMPT_COOKIE_NAME, SESSION_COOKIE_NAME
 from app.services import owner_console_service as owner_svc
 from app.services.category_preference_service import ensure_category_preference_for_name
@@ -50,6 +51,67 @@ from tests._journey_test_support import (
 
 __all__ = ["browser_page", "installed_web", "journey"]
 pytestmark = DB_MARKS
+
+
+def _funding_account(journey: Journey, *, name: str, currency: str = "CNY") -> str:
+    with SessionLocal() as db:
+        resolve_write_capability(db)
+        account = FinancialAccount(
+            tenant_id=journey.ledger,
+            owner_account_id=journey.installed.installation_account_id,
+            visibility="ledger",
+            name=name,
+            kind="bank",
+            currency_code=currency,
+            balance_known=True,
+            opening_date=date(2026, 1, 1),
+            opening_source="期初核对",
+        )
+        db.add(account)
+        db.flush()
+        db.add(AccountMovement(
+            tenant_id=journey.ledger, account_id=account.id, event_public_id=account.public_id,
+            component_id="opening", kind="opening", amount_minor=50_000, home_amount_cents=50_000,
+            home_currency_code="CNY", occurred_on=date(2026, 1, 1), note="期初",
+            actor_account_id=journey.installed.installation_account_id,
+        ))
+        db.commit()
+        return account.public_id
+
+
+def _select_usd_funding(page: BrowserPage, journey: Journey, account_id: str) -> None:
+    spending_date = date.fromisoformat(page.js('document.querySelector("[name=spent_at]").value.slice(0, 10)'))
+    with SessionLocal() as db:
+        resolve_write_capability(db)
+        db.add(ExchangeRate(
+            tenant_id=journey.ledger, currency_code="USD", home_currency_code="CNY",
+            rate_date=spending_date, rate_to_cny=Decimal("7"),
+        ))
+        db.commit()
+    page.script(
+        'document.querySelector("[data-funding-add]").click(); '
+        'const sel = f.querySelector("[data-funding-rows] select"); '
+        'sel.value = args[0]; sel.dispatchEvent(new Event("change", {bubbles:true}));',
+        account_id,
+    )
+
+
+def _lose_continue_response(page: BrowserPage) -> dict:
+    page.script("""
+        const realFetch = window.fetch.bind(window);
+        window.fetch = async (url, init) => {
+          const response = await realFetch(url, init);
+          if (new Headers(init?.headers).get("X-Ticketbox-Manual-Continue") === "1") {
+            window.__acceptedContinue = await response.clone().json();
+            throw new TypeError("simulated lost response after commit");
+          }
+          return response;
+        };
+        f.querySelector("[data-manual-next-entry]").click();
+    """)
+    accepted = page.wait("window.__acceptedContinue")
+    assert "ack" in accepted, accepted.get("error")
+    return accepted
 
 
 def test_j1_expired_owner_entry_preserves_target_ledger_across_reordered_tabs(installed_web) -> None:
@@ -118,29 +180,7 @@ def test_j2_batch_queue_scope_stays_bounded_when_newer_pending_arrives(journey: 
 
 
 def test_j3_continue_carries_single_account_and_refuses_cleared_funding_amount(journey: Journey, browser_page: BrowserPage) -> None:
-    with SessionLocal() as db:
-        resolve_write_capability(db)
-        acct = FinancialAccount(
-            tenant_id=journey.ledger,
-            owner_account_id=journey.installed.installation_account_id,
-            visibility="ledger",
-            name="招行卡",
-            kind="bank",
-            currency_code="CNY",
-            balance_known=True,
-            opening_date=date(2026, 1, 1),
-            opening_source="期初核对",
-        )
-        db.add(acct)
-        db.flush()
-        db.add(AccountMovement(
-            tenant_id=journey.ledger, account_id=acct.id, event_public_id=acct.public_id,
-            component_id="opening", kind="opening", amount_minor=50_000, home_amount_cents=50_000,
-            home_currency_code="CNY", occurred_on=date(2026, 1, 1), note="期初",
-            actor_account_id=journey.installed.installation_account_id,
-        ))
-        db.commit()
-        acct_pub = acct.public_id
+    acct_pub = _funding_account(journey, name="招行卡")
 
     # 1. Inline continue carries merchant + refreshed single account row_version, while one_off category resets to 其他:
     form = journey.new_form()
@@ -176,31 +216,29 @@ def test_j3_continue_carries_single_account_and_refuses_cleared_funding_amount(j
         assert account_balance(db, live_acct) == 50_000 - 1850
 
 
-def test_j3_lost_continue_response_keeps_next_currency_and_merchant(
+def test_j3_lost_continue_response_keeps_reusable_defaults_and_result_offers_explicit_next_entry(
     journey: Journey, browser_page: BrowserPage
 ) -> None:
     page = browser_page
-    page.open_form(ledger_id=journey.ledger)
+    acct_pub = _funding_account(journey, name="境外卡", currency="USD")
+    page.open_form(
+        ledger_id=journey.ledger,
+        return_to="confirmed",
+        return_month="2026-11",
+        return_page="2",
+        return_query="咖啡",
+    )
     ref = page.js('document.querySelector("[name=client_ref]").value')
     page.fill("currency_code", "USD", "change")
     page.fill("merchant", "境外咖啡")
+    page.fill("category", "餐饮")
     page.fill("amount_major", "12.30")
-    page.script("""
-        const realFetch = window.fetch.bind(window);
-        window.fetch = async (url, init) => {
-          const response = await realFetch(url, init);
-          if (new Headers(init?.headers).get("X-Ticketbox-Manual-Continue") === "1") {
-            window.__acceptedContinue = await response.clone().json();
-            throw new TypeError("simulated lost response after commit");
-          }
-          return response;
-        };
-        f.querySelector("[data-manual-next-entry]").click();
-    """)
-    page.wait("window.__acceptedContinue != null")
-    accepted = page.js("window.__acceptedContinue")
+    _select_usd_funding(page, journey, acct_pub)
+    accepted = _lose_continue_response(page)
     assert accepted["ack"]["clientRef"] == ref
-    assert (accepted["currency_code"], accepted["merchant"]) == ("USD", "境外咖啡")
+    assert (accepted["currency_code"], accepted["merchant"], accepted["category"]) == ("USD", "境外咖啡", "餐饮")
+    accepted_funding = json.loads(accepted["carried_funding_json"])
+    assert len(accepted_funding) == 1 and accepted_funding[0]["account_row_version"] == 2
     assert page.js(
         f'(() => {{ const r = window.TicketboxManualDrafts.read({json.dumps(ref)}); '
         'return [r.phase, r.afterSave ?? "ordinary"]; })()'
@@ -215,6 +253,7 @@ def test_j3_lost_continue_response_keeps_next_currency_and_merchant(
     next_values = page.js(
         '[document.querySelector("[name=currency_code]").value, '
         'document.querySelector("[name=merchant]").value, '
+        'document.querySelector("[name=category]").value, '
         'document.querySelector("[name=amount_major]").value, '
         'document.querySelector("[name=funding_json]").value]'
     )
@@ -227,23 +266,107 @@ def test_j3_lost_continue_response_keeps_next_currency_and_merchant(
             )
         ).all()
         assert [(row.original_currency_code, row.merchant) for row in rows] == [("USD", "境外咖啡")]
-    assert next_values == ["USD", "境外咖啡", "", "[]"]
+    reopened_funding = json.loads(next_values[4])
+    assert next_values[:4] == ["USD", "境外咖啡", "餐饮", ""]
+    assert len(reopened_funding) == 1
+    assert reopened_funding[0]["account_public_id"] == acct_pub
+    assert reopened_funding[0]["account_row_version"] == 2
+    assert reopened_funding[0]["expense_amount"] == reopened_funding[0]["account_amount"] == ""
+
+    # A second lost acknowledgement takes the existing “view save result” path.
+    # Verification must not navigate away; the user explicitly chooses the trusted next form.
+    next_ref = page.js('document.querySelector("[name=client_ref]").value')
+    page.fill("amount_major", "4.20")
+    page.fill("merchant", "机场咖啡")
+    page.fill("category", "差旅")
+    page.script(
+        'const oneOff = document.querySelector("[data-category-one-off]"); '
+        'oneOff.checked = true; const event = new Event("input", {bubbles:true}); '
+        'event.ticketboxUserPick = true; oneOff.dispatchEvent(event);'
+    )
+    assert _lose_continue_response(page)["ack"]["clientRef"] == next_ref
+    page.wait('!document.querySelector("[data-manual-result]").hidden')
+    result_href = page.js('document.querySelector("[data-manual-result]").getAttribute("href")')
+    page.goto(result_href)
+    page.wait(
+        'document.querySelector("[data-manual-result-heading]")?.textContent === "这笔记录，已保存" '
+        '&& document.querySelector("[data-manual-result-continue]") '
+        '&& !document.querySelector("[data-manual-result-continue]").hidden'
+    )
+    result_state = page.js("""(() => {
+        const next = document.querySelector("[data-manual-result-continue]");
+        const primary = document.querySelector("[data-manual-result-primary-action]");
+        const detail = document.querySelector(".product-entry");
+        return {
+          path: location.pathname,
+          nextText: next.textContent.trim(), nextHref: next.href,
+          primaryText: primary.textContent.trim(), primaryHref: primary.href,
+          detailHref: detail?.href || "",
+        };
+    })()""")
+    assert result_state["path"] == "/web/expenses/new/result"
+    assert result_state["nextText"] == "继续记下一笔"
+    assert result_state["primaryText"] == "完成并返回"
+    assert "/web/confirmed?" in result_state["primaryHref"]
+    assert "/web/expenses/" in result_state["detailHref"] and "/edit?" in result_state["detailHref"]
+    next_query = page.js(
+        '(() => Object.fromEntries(new URL(document.querySelector("[data-manual-result-continue]").href).searchParams))()'
+    )
+    assert next_query == {
+        "ledger_id": journey.ledger,
+        "return_to": "confirmed",
+        "return_month": "2026-11",
+        "return_page": "2",
+        "return_query": "咖啡",
+        "carried_currency": "USD",
+        "carried_merchant": "机场咖啡",
+        "carried_category": "其他",
+        "carried_account": acct_pub,
+    }
+    page.js('document.querySelector("[data-manual-result-continue]").click(); true')
+    page.wait(
+        'location.pathname === "/web/expenses/new" '
+        '&& document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"'
+    )
+    clicked_values = page.js(
+        '[document.querySelector("[name=currency_code]").value, '
+        'document.querySelector("[name=merchant]").value, '
+        'document.querySelector("[name=category]").value, '
+        'document.querySelector("[name=amount_major]").value, '
+        'document.querySelector("[name=funding_json]").value]'
+    )
+    clicked_funding = json.loads(clicked_values[4])
+    assert clicked_values[:4] == ["USD", "机场咖啡", "其他", ""]
+    assert len(clicked_funding) == 1 and clicked_funding[0]["account_row_version"] == 3
+    assert clicked_funding[0]["expense_amount"] == clicked_funding[0]["account_amount"] == ""
+    assert page.js(f'window.TicketboxManualDrafts.read({json.dumps(next_ref)})') is None
 
 
 def test_j3_lost_native_primary_response_reopens_fresh_defaults(
     journey: Journey, browser_page: BrowserPage, monkeypatch
 ) -> None:
     page = browser_page
+    acct_pub = _funding_account(journey, name="普通保存卡", currency="USD")
     page.open_form(ledger_id=journey.ledger)
     ref = page.js('document.querySelector("[name=client_ref]").value')
+    result_href = page.js("""(() => {
+        const url = new URL("/web/expenses/new/result", location.origin);
+        url.searchParams.set("ledger_id", document.querySelector("[name=ledger_id]").value);
+        url.searchParams.set("client_ref", document.querySelector("[name=client_ref]").value);
+        url.searchParams.set("draft_scope", document.querySelector("[data-manual-draft-scope]").dataset.manualDraftScope);
+        url.searchParams.set("verify", "1");
+        return url.pathname + url.search;
+    })()""")
     observed_fields = (
-        '["currency_code", "merchant", "amount_major"].map('
+        '["currency_code", "merchant", "category", "amount_major", "funding_json"].map('
         'name => document.querySelector("[name=" + name + "]").value)'
     )
     fresh = page.js(observed_fields)
     page.fill("currency_code", "USD", "change")
     page.fill("merchant", "普通保存对照")
+    page.fill("category", "普通分类")
     page.fill("amount_major", "12.30")
+    _select_usd_funding(page, journey, acct_pub)
 
     dispatch = app.middleware_stack
 
@@ -271,16 +394,34 @@ def test_j3_lost_native_primary_response_reopens_fresh_defaults(
                 Expense.draft_idempotency_key.endswith(f":{ref}"),
             )
         ).all()
-        assert [(row.original_currency_code, row.original_amount_minor, row.merchant) for row in rows] == [
-            ("USD", 1230, "普通保存对照")
+        assert [(row.original_currency_code, row.original_amount_minor, row.merchant, row.category) for row in rows] == [
+            ("USD", 1230, "普通保存对照", "普通分类")
         ]
 
-    page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
+    page.goto(result_href)
     page.wait(
         f'!window.TicketboxManualDrafts.read({json.dumps(ref)}) '
-        '&& document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"'
+        '&& document.querySelector("[data-manual-result-heading]")?.textContent === "这笔记录，已保存"'
     )
+    assert page.js('document.querySelector("[data-manual-result-continue]")') is None
+    assert page.js('document.querySelector("[data-manual-result-primary-action]").textContent.trim()') == "完成并返回"
+    assert page.js('Boolean(document.querySelector(".product-entry"))') is True
+    page.goto(f"{NEW}?ledger_id={journey.ledger}")
+    page.wait('document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"')
     assert page.js(observed_fields) == fresh
+
+    missing_ref = uuid4().hex
+    missing_href = page.js(f"""(() => {{
+        const url = new URL("/web/expenses/new/result", location.origin);
+        url.searchParams.set("ledger_id", document.querySelector("[name=ledger_id]").value);
+        url.searchParams.set("client_ref", {json.dumps(missing_ref)});
+        url.searchParams.set("draft_scope", document.querySelector("[data-manual-draft-scope]").dataset.manualDraftScope);
+        url.searchParams.set("verify", "1");
+        return url.pathname + url.search;
+    }})()""")
+    page.goto(missing_href)
+    assert page.js('document.querySelector("[data-manual-result-heading]").textContent') == "还未核实保存结果"
+    assert page.js('document.querySelector("[data-manual-result-continue]")') is None
 
 
 def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_conflict(journey: Journey, browser_page: BrowserPage) -> None:
@@ -397,6 +538,7 @@ def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_confl
         browser_page.js("window.__releaseReconcile(); true")
         browser_page.wait('document.querySelector("[data-manual-result-heading]")?.textContent === "这份草稿与已保存回执不一致，尚未保存"')
         assert browser_page.js('document.querySelector("[data-manual-draft-ack]")') is None
+        assert browser_page.js('document.querySelector("[data-manual-result-continue]")') is None
         assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.values.amount_major') == "22.00"
         assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.serverResult') == "conflict"
     finally:

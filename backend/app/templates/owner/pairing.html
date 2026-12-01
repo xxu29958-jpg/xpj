@@ -39,8 +39,8 @@
       <p>目标账本：<strong>{{ pairing_result.ledger_name }}</strong></p>
       <div class="code-big" data-pairing-code>{{ pairing_result.pairing_code }}</div>
       <div class="workspace-save">
-        <button class="btn btn-secondary" type="button" data-copy-pairing-code="{{ pairing_result.pairing_code }}">复制连接码</button>
-        {% if android_server_url and not selected_recovery_device_id %}<button class="btn btn-secondary" type="button" data-copy-pairing-handoff="{{ android_server_url.rstrip('/') }}/web/auth/login#pairing={{ pairing_result.pairing_code }}">复制完整连接信息</button>{% endif %}
+        <button class="btn btn-secondary" type="button" data-copy-pairing-code>复制连接码</button>
+        {% if android_server_url and not selected_recovery_device_id %}<button class="btn btn-secondary" type="button" data-copy-pairing-handoff="{{ android_server_url.rstrip('/') }}/web/auth/login#pairing=">复制完整连接信息</button>{% endif %}
       </div>
       <p class="workspace-note">有效期至 {{ pairing_result.expires_at|owner_datetime }}，一次性使用。失效后请重新生成。</p>
       {% if android_server_url %}<div class="workspace-pairing-address"><h3>服务地址</h3><code>{{ android_server_url }}</code><button class="btn btn-secondary" type="button" data-copy-server-url="{{ android_server_url }}">复制地址</button></div>{% endif %}

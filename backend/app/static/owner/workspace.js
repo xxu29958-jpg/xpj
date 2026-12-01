@@ -204,8 +204,13 @@
             copyButtons.forEach(function (item) {
                 item.textContent = item === button ? "正在复制…" : (item.dataset.idleLabel || item.textContent);
             });
-            var value = button.dataset.copyServerUrl || button.dataset.copyPairingCode || button.dataset.copyPairingHandoff || "";
             try {
+                var value = button.dataset.copyServerUrl;
+                if (!value) {
+                    var code = document.querySelector("[data-pairing-code]").textContent.trim();
+                    if (!/^[0-9]{8}$/.test(code)) throw new Error("invalid_pairing_code");
+                    value = (button.dataset.copyPairingHandoff || "") + code;
+                }
                 await navigator.clipboard.writeText(value);
                 if (attempt === copyAttempt) button.textContent = "已复制";
             } catch (_) {

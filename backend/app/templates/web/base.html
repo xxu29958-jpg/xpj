@@ -226,7 +226,7 @@
     <div class="mobile-chrome">
       <header class="product-topbar">
       {% if task_return_href|default('') %}
-      <a class="product-button product-button--quiet" href="{{ task_return_href }}"><svg width="20" height="20" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#arrow-left"/></svg> <span data-task-return-label>{{ task_return_label }}</span></a>
+      <a class="product-button product-button--quiet" href="{{ task_return_href }}"><svg width="20" height="20" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#arrow-left"/></svg> {% block task_return_text %}{{ task_return_label }}{% endblock %}</a>
       <span class="topbar-spacer"></span><span class="product-eyebrow">{{ page_title }}</span>
       {% elif _is_expense_detail %}
       <a class="product-button product-button--quiet" href="{{ edit_return_href }}" data-review-stage="primary"><svg width="20" height="20" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#arrow-left"/></svg> {{ edit_return_label or ('收件箱' if _inbox_task else '流水') }}</a>

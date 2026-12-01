@@ -2,6 +2,7 @@
 {% set page_surface = 'tertiary' %}
 {% set page_title = '保存结果' %}
 {% extends "base.html" %}
+{% block task_return_text %}<span data-task-return-label>{{ task_return_label }}</span>{% endblock %}
 {% block title %}保存结果 — 小票夹{% endblock %}
 {% block content %}
 {% set _conflict = receipt_conflict|default(false) %}
@@ -39,6 +40,7 @@
   </a>
   {% endif %}
   <div class="expense-confirmation-actions">
+    {% if _verify %}<a data-manual-result-continue class="product-button" hidden>继续记下一笔</a>{% endif %}
     <a data-manual-result-primary-action class="product-button product-button--primary" href="{{ task_return_href }}">{{ '返回原稿' if (not receipt or _conflict or _verify) else '完成并返回' }}</a>
   </div>
 </section>

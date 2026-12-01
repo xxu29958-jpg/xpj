@@ -184,19 +184,21 @@ def _browser_process(origin: str, token: str, profile: Path):
     edge = browser_runtime._discover_database_browser()
     cdp = browser_runtime._edge_cdp()
     profile.mkdir()
-    proc = subprocess.Popen(
-        [
-            edge, "--headless=new", "--disable-background-networking", "--disable-gpu",
-            "--no-first-run", "--remote-allow-origins=*", "--remote-debugging-port=0",
-            f"--user-data-dir={profile}", "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    startup_log = profile / "browser-startup.log"
+    with startup_log.open("wb") as output:
+        proc = subprocess.Popen(
+            [
+                edge, "--headless=new", "--disable-background-networking", "--disable-gpu",
+                "--no-first-run", "--remote-allow-origins=*", "--remote-debugging-port=0",
+                f"--user-data-dir={profile}", "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=output,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     page = endpoint = None
     try:
-        port, browser_path = cdp._wait_for_devtools(profile, proc)
+        port, browser_path = cdp._wait_for_devtools(profile, proc, timeout=30.0)
         endpoint = f"ws://127.0.0.1:{port}{browser_path}"
         page = cdp._WebSocket(cdp._page_websocket(port))
         page.request("Page.enable")
@@ -207,6 +209,12 @@ def _browser_process(origin: str, token: str, profile: Path):
         )
         assert cookie["success"]
         yield BrowserPage(cdp, page, origin, port)
+    except cdp._DevToolsTransportError as error:
+        if page is None:
+            with startup_log.open("rb") as output:
+                output.seek(max(0, startup_log.stat().st_size - 4096))
+                error.add_note(output.read().decode("utf-8", errors="replace"))
+        raise
     finally:
         cdp._stop_edge(proc, page=page, browser_endpoint=endpoint)
 

@@ -236,7 +236,7 @@ private fun PreparedManualExpenseSheet(
         ManualExpenseSheet(
             state = ManualExpenseSheetState(
                 categories = state.categories,
-                saving = state.creatingManual,
+                saving = state.creatingManual || state.manualCreateResult != null,
                 recentMerchants = state.recentMerchants,
                 initialCurrency = seed.currency ?: captured,
                 ledgerHomeCurrency = captured,
