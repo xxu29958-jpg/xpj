@@ -314,7 +314,7 @@ def test_manual_original_follows_its_creation_receipt_without_losing_file_or_rec
     monkeypatch.setattr(web_expense_create, "_resolve_selected_ledger_id", lambda *a, **k: "owner")
     monkeypatch.setattr(web_expense_create, "_sidebar_counts", lambda *a: (0, 1))
     monkeypatch.setattr(web_expense_create, "manual_draft_scope", lambda *a: original_tests.SCOPE)
-    monkeypatch.setattr(web_expense_create, "current_calendar", lambda *a, **k: SimpleNamespace(revision=1, timezone_name="Asia/Shanghai"))
+    monkeypatch.setattr("app.routes._web_manual_continue.current_calendar", lambda *a, **k: SimpleNamespace(revision=1, timezone_name="Asia/Shanghai"))
     monkeypatch.setattr(web_expense_create, "list_ledger_category_options", lambda *a, **k: ["其他"])
     creations = []
     native_statuses = []

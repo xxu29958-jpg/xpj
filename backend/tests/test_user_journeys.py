@@ -9,7 +9,7 @@ from decimal import Decimal
 from html import unescape
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from starlette.responses import PlainTextResponse
 
 from app.database import SessionLocal
@@ -406,6 +406,12 @@ def test_j3_lost_native_primary_response_reopens_fresh_defaults(
     assert page.js('document.querySelector("[data-manual-result-continue]")') is None
     assert page.js('document.querySelector("[data-manual-result-primary-action]").textContent.trim()') == "完成并返回"
     assert page.js('Boolean(document.querySelector(".product-entry"))') is True
+    matched_detail_href = page.js('document.querySelector("[data-manual-result-surface] a.product-entry").href')
+    page.goto(matched_detail_href)
+    page.wait('!!document.querySelector("[data-manual-draft-ack]")')
+    assert page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})') is None
+    assert page.js('document.querySelector("[data-manual-draft-ack-status]").hidden') is True
+    assert page.js('document.body.innerText.includes("12.30")')
     page.goto(f"{NEW}?ledger_id={journey.ledger}")
     page.wait('document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"')
     assert page.js(observed_fields) == fresh
@@ -506,20 +512,60 @@ def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_confl
     browser_page.wait(f'!window.TicketboxManualDrafts.read({json.dumps(ref)}) && document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"')
     assert browser_page.js('!document.querySelector("[data-manual-saved-banner]").hidden') is True
 
-    # Seed conflicting 22.00 CNY under same ref, open result BEFORE reconciliation responds, then receive response:
-    browser_page.script(
-        'const [ref] = args; const scope = JSON.parse(f.dataset.manualDraftScope); '
-        'const base = Object.fromEntries(d.fields.filter(n => f.elements.namedItem(n)).map(n => [n, f.elements.namedItem(n).value || ""])); '
-        'd.save(scope, ref, "submitted", {...base, amount_major: "22.00", currency_code: "CNY", merchant: "全家", category: "餐饮"});',
+    # Submit a conflicting 22.00 draft under the accepted ref and drop its real
+    # 422 reply. Its optional original must remain local until the stored
+    # request fingerprint, not merely the ref/scope, is proven to match.
+    conflict = browser_page.script(
+        """
+        const [ref] = args;
+        const scope = JSON.parse(f.dataset.manualDraftScope);
+        const base = Object.fromEntries(
+          d.fields.filter(name => f.elements.namedItem(name))
+            .map(name => [name, f.elements.namedItem(name).value || ""])
+        );
+        const file = new File([new Uint8Array([21, 34, 55, 89])], "conflicting-original.jpg", {type: "image/jpeg"});
+        const originalFile = await window.TicketboxManualOriginal.retain(scope, ref, file);
+        const values = {...base, amount_major: "22.00", currency_code: "CNY", merchant: "全家",
+          category: "餐饮", original_file: originalFile};
+        d.save(scope, ref, "submitted", values, "", "continue");
+        const body = new FormData(f);
+        d.fields.forEach(name => {
+          if (values[name] !== undefined) body.set(name, values[name]);
+        });
+        body.set("client_ref", ref);
+        body.set("after_save", "continue");
+        let observed = null;
+        try {
+          const response = await fetch(f.action, {method: "POST", body,
+            headers: {"X-Ticketbox-Manual-Continue": "1", Accept: "application/json"}});
+          const reply = await response.clone().json();
+          observed = [response.status, reply.error_code];
+          throw new TypeError("simulated dropped conflict reply");
+        } catch (error) {
+          if (!observed) throw error;
+        }
+        return [...observed, originalFile];
+        """,
         ref,
     )
+    assert conflict[:2] == [422, "idempotency_key_reused"]
+    original_file = conflict[2]
     hook = browser_page.page.request(
         "Page.addScriptToEvaluateOnNewDocument",
         {"source": (
             "const _origFetch = window.fetch.bind(window);"
-            "window.__reconcileGate = new Promise(r => { window.__releaseReconcile = r; });"
+            "window.__reconcileGate = new Promise((resolve, reject) => {"
+            "  window.__releaseReconcile = resolve;"
+            "  window.__failReconcile = () => reject(new TypeError('simulated unknown verification result'));"
+            "});"
             "window.fetch = async (u, init) => {"
-            "  if (String(u).endsWith('/web/expenses/new/result') && init?.method === 'POST') {"
+            "  const target = new URL(String(u), location.href);"
+            "  if (target.pathname === '/web/expenses/new/result' && init?.method === 'POST') {"
+            "    const body = init.body;"
+            "    const values = JSON.parse(body.get('draft_values'));"
+            "    const scope = JSON.parse(body.get('draft_scope'));"
+            "    window.__reconcileRequest = [target.pathname, target.searchParams.get('ledger_id'),"
+            "      body.get('ledger_id'), body.get('client_ref'), scope.ledgerId, values.amount_major];"
             "    window.__reconcileRequested = true; await window.__reconcileGate;"
             "  }"
             "  return _origFetch(u, init);"
@@ -529,24 +575,63 @@ def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_confl
     try:
         browser_page.goto(f"/web/confirmed?ledger_id={journey.ledger}")
         browser_page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
-        browser_page.wait('window.__reconcileRequested === true && !document.querySelector("[data-manual-result]").hidden')
+        browser_page.wait('document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "submitted" '
+            '&& !document.querySelector("[data-manual-result]").hidden')
         result_href = browser_page.js('document.querySelector("[data-manual-result]").getAttribute("href")')
         browser_page.goto(result_href)
         browser_page.wait("window.__reconcileRequested === true")
+        assert browser_page.js("window.__reconcileRequest") == [
+            "/web/expenses/new/result", journey.ledger, journey.ledger, ref, journey.ledger, "22.00"
+        ]
         assert browser_page.js('document.querySelector("[data-manual-draft-ack]")') is None
         assert browser_page.js('document.querySelector("[data-manual-result-heading]").textContent') != "这笔记录，已保存"
-        browser_page.js("window.__releaseReconcile(); true")
-        browser_page.wait('document.querySelector("[data-manual-result-heading]")?.textContent === "这份草稿与已保存回执不一致，尚未保存"')
-        assert browser_page.js('document.querySelector("[data-manual-draft-ack]")') is None
-        assert browser_page.js('document.querySelector("[data-manual-result-continue]")') is None
+        detail_href = browser_page.js('document.querySelector("[data-manual-result-surface] a.product-entry").href')
+        browser_page.goto(detail_href)
+        browser_page.wait("window.__reconcileRequested === true")
+        assert browser_page.js("window.__reconcileRequest") == [
+            "/web/expenses/new/result", journey.ledger, journey.ledger, ref, journey.ledger, "22.00"
+        ]
         assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.values.amount_major') == "22.00"
-        assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.serverResult') == "conflict"
+        assert browser_page.js('document.querySelector("[data-manual-draft-ack-status]").textContent').startswith("正在核对本地原稿")
+        assert browser_page.js(
+            f'(async () => {{ const record = window.TicketboxManualDrafts.read({json.dumps(ref)}); '
+            'const file = await window.TicketboxDraftFiles.get(window.TicketboxManualDrafts.key(record.clientRef), '
+            'record.scope, JSON.parse(record.values.original_file), window.TicketboxManualDrafts.matches); '
+            'return [file.name, file.size, window.TicketboxAttachmentDrafts.store.read(record.clientRef)]; })()'
+        ) == ["conflicting-original.jpg", 4, None]
+
+        # An unknown verification result retains everything and offers a real retry.
+        browser_page.js("window.__failReconcile(); true")
+        browser_page.wait('document.querySelector("[data-manual-original-continue]").textContent === "重试核对保存结果"')
+        assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.values.original_file') == original_file
+        retry_href = browser_page.js('document.querySelector("[data-manual-original-continue]").href')
+        browser_page.goto(retry_href)
+        browser_page.wait("window.__reconcileRequested === true")
+        browser_page.js("window.__releaseReconcile(); true")
+        browser_page.wait(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.serverResult === "conflict"')
+        assert browser_page.js('document.querySelector("[data-manual-draft-ack-status]").textContent').startswith("当前账单已保存，但同编号")
+        conflict_return = browser_page.js(
+            '(() => { const u = new URL(document.querySelector("[data-manual-original-continue]").href); '
+            'return [u.pathname, u.searchParams.get("ledger_id"), u.hash, '
+            'document.querySelector("[data-manual-original-continue]").textContent]; })()'
+        )
+        assert conflict_return == ["/web/expenses/new", journey.ledger, f"#manual-{ref}", "返回未保存原稿"]
+        assert browser_page.js(
+            f'(async () => {{ const record = window.TicketboxManualDrafts.read({json.dumps(ref)}); '
+            'const file = await window.TicketboxDraftFiles.get(window.TicketboxManualDrafts.key(record.clientRef), '
+            'record.scope, JSON.parse(record.values.original_file), window.TicketboxManualDrafts.matches); '
+            'return [file.name, window.TicketboxAttachmentDrafts.store.read(record.clientRef)]; })()'
+        ) == ["conflicting-original.jpg", None]
     finally:
         browser_page.page.request("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook})
 
     browser_page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
     browser_page.wait('document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "blocked"')
     assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.values.amount_major') == "22.00"
+    assert browser_page.js(f'window.TicketboxManualDrafts.read({json.dumps(ref)})?.values.original_file') == original_file
     assert browser_page.js('document.querySelector("[data-manual-saved-banner]").hidden') is True
     with SessionLocal() as db:
-        assert db.scalar(select(func.count()).select_from(Expense).where(Expense.tenant_id == journey.ledger, Expense.source == "手动记账")) == 1
+        rows = db.scalars(select(Expense).where(
+            Expense.tenant_id == journey.ledger, Expense.source == "手动记账"
+        )).all()
+        assert [(row.amount_cents, row.merchant) for row in rows] == [(1550, "全家")]

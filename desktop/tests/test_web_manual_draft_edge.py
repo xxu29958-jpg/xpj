@@ -11,6 +11,8 @@ import html
 import json
 import os
 import threading
+from email import policy
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -64,6 +66,7 @@ def test_real_edge_manual_intent_survives_reload_and_unknown_response(tmp_path: 
     if edge is None:
         pytest.skip("Microsoft Edge is required")
     posts: list[dict[str, list[str]]] = []
+    verified_refs: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
@@ -92,7 +95,32 @@ def test_real_edge_manual_intent_survives_reload_and_unknown_response(tmp_path: 
             else:
                 self.reply(b"not found", status=404)
 
+        def verify_receipt(self) -> None:
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            headers = f"Content-Type: {self.headers['Content-Type']}\r\n\r\n".encode()
+            message = BytesParser(policy=policy.default).parsebytes(headers + raw)
+            fields = {
+                part.get_param("name", header="content-disposition"): part.get_payload(decode=True).decode("utf-8")
+                for part in message.iter_parts()
+            }
+            saved = posts[-1]
+            values = json.loads(fields["draft_values"])
+            matches = (
+                fields["client_ref"] == saved["client_ref"][0]
+                and json.loads(fields["draft_scope"]) == _SCOPE
+                and fields["ledger_id"] == _SCOPE["ledgerId"]
+                and all(values.get(key, "") == saved.get(key, [""])[0] for key in _VALUES)
+            )
+            answer = {"status": "conflict"}
+            if matches:
+                verified_refs.append(fields["client_ref"])
+                answer = {"status": "matched", "ack": {"scope": _SCOPE, "clientRef": fields["client_ref"]}}
+            self.reply(json.dumps(answer).encode(), content_type="application/json")
+
         def do_POST(self) -> None:
+            if urlsplit(self.path).path == "/web/expenses/new/result":
+                self.verify_receipt()
+                return
             assert self.path == "/submit"
             form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode(), keep_blank_values=True)
             posts.append(form)
@@ -120,6 +148,7 @@ def test_real_edge_manual_intent_survives_reload_and_unknown_response(tmp_path: 
         thread.join(timeout=5)
     assert result == {"reload": True, "lock": True, "retry": True, "ack": True, "quarantine": True, "storage": True}
     assert len(posts) == 2
+    assert verified_refs == posts[1]["client_ref"]
     assert posts[0] == posts[1]
     assert posts[0]["amount_major"] == ["28.50"]
     assert posts[0]["currency_code"] == ["EUR"]
