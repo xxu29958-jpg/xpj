@@ -140,6 +140,7 @@ def web_manual_expense_reconcile_result(
     client_ref: str = Form(pattern="^[0-9a-f]{32}$"),
     draft_scope: str = Form(),
     draft_values: str = Form(default="{}"),
+    after_save: str = Form(default=""),
     csrf_token: str = Form(default=""),
     ledger_id: str | None = Form(default=None),
     return_context: ExpenseReturnContext = Depends(expense_return_form_context),
@@ -164,6 +165,7 @@ def web_manual_expense_reconcile_result(
         raw_values=raw_values,
         payload_builder=_payload_from_saved_values,
         origin=return_context.as_kwargs(),
+        continue_entry=after_save == "continue",
     )
 
 

@@ -9,8 +9,10 @@ from html import unescape
 from uuid import uuid4
 
 from sqlalchemy import func, select
+from starlette.responses import PlainTextResponse
 
 from app.database import SessionLocal
+from app.main import app
 from app.middleware.csrf import CSRF_COOKIE_NAME
 from app.models import AccountMovement, BackgroundTask, Expense, FinancialAccount
 from app.routes.web_auth import PAIRING_ATTEMPT_COOKIE_NAME, SESSION_COOKIE_NAME
@@ -172,6 +174,113 @@ def test_j3_continue_carries_single_account_and_refuses_cleared_funding_amount(j
     with SessionLocal() as db:
         live_acct = db.scalar(select(FinancialAccount).where(FinancialAccount.public_id == acct_pub))
         assert account_balance(db, live_acct) == 50_000 - 1850
+
+
+def test_j3_lost_continue_response_keeps_next_currency_and_merchant(
+    journey: Journey, browser_page: BrowserPage
+) -> None:
+    page = browser_page
+    page.open_form(ledger_id=journey.ledger)
+    ref = page.js('document.querySelector("[name=client_ref]").value')
+    page.fill("currency_code", "USD", "change")
+    page.fill("merchant", "境外咖啡")
+    page.fill("amount_major", "12.30")
+    page.script("""
+        const realFetch = window.fetch.bind(window);
+        window.fetch = async (url, init) => {
+          const response = await realFetch(url, init);
+          if (new Headers(init?.headers).get("X-Ticketbox-Manual-Continue") === "1") {
+            window.__acceptedContinue = await response.clone().json();
+            throw new TypeError("simulated lost response after commit");
+          }
+          return response;
+        };
+        f.querySelector("[data-manual-next-entry]").click();
+    """)
+    page.wait("window.__acceptedContinue != null")
+    accepted = page.js("window.__acceptedContinue")
+    assert accepted["ack"]["clientRef"] == ref
+    assert (accepted["currency_code"], accepted["merchant"]) == ("USD", "境外咖啡")
+    assert page.js(
+        f'(() => {{ const r = window.TicketboxManualDrafts.read({json.dumps(ref)}); '
+        'return [r.phase, r.afterSave ?? "ordinary"]; })()'
+    ) == ["submitted", "continue"]
+
+    page.goto(f"/web/confirmed?ledger_id={journey.ledger}")
+    page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
+    page.wait(
+        f'!window.TicketboxManualDrafts.read({json.dumps(ref)}) '
+        '&& document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"'
+    )
+    next_values = page.js(
+        '[document.querySelector("[name=currency_code]").value, '
+        'document.querySelector("[name=merchant]").value, '
+        'document.querySelector("[name=amount_major]").value, '
+        'document.querySelector("[name=funding_json]").value]'
+    )
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Expense).where(
+                Expense.tenant_id == journey.ledger,
+                Expense.source == "手动记账",
+                Expense.draft_idempotency_key.endswith(f":{ref}"),
+            )
+        ).all()
+        assert [(row.original_currency_code, row.merchant) for row in rows] == [("USD", "境外咖啡")]
+    assert next_values == ["USD", "境外咖啡", "", "[]"]
+
+
+def test_j3_lost_native_primary_response_reopens_fresh_defaults(
+    journey: Journey, browser_page: BrowserPage, monkeypatch
+) -> None:
+    page = browser_page
+    page.open_form(ledger_id=journey.ledger)
+    ref = page.js('document.querySelector("[name=client_ref]").value')
+    observed_fields = (
+        '["currency_code", "merchant", "amount_major"].map('
+        'name => document.querySelector("[name=" + name + "]").value)'
+    )
+    fresh = page.js(observed_fields)
+    page.fill("currency_code", "USD", "change")
+    page.fill("merchant", "普通保存对照")
+    page.fill("amount_major", "12.30")
+
+    dispatch = app.middleware_stack
+
+    async def lose_detail_response(scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"].endswith("/edit"):
+            await PlainTextResponse("test lost detail response", status_code=503)(scope, receive, send)
+            return
+        await dispatch(scope, receive, send)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "middleware_stack", lose_detail_response)
+        page.js("setTimeout(() => document.querySelector('[data-manual-submit]').click(), 0); true")
+        page.wait('document.body?.textContent.includes("test lost detail response")')
+
+    stored = page.js(
+        f'(() => {{ const r = JSON.parse(localStorage.getItem('
+        f'{json.dumps("ticketbox:manual-draft:v1:" + ref)})); '
+        'return [r.phase, r.afterSave ?? "ordinary"]; })()'
+    )
+    assert stored == ["submitted", "ordinary"]
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Expense).where(
+                Expense.tenant_id == journey.ledger,
+                Expense.draft_idempotency_key.endswith(f":{ref}"),
+            )
+        ).all()
+        assert [(row.original_currency_code, row.original_amount_minor, row.merchant) for row in rows] == [
+            ("USD", 1230, "普通保存对照")
+        ]
+
+    page.goto(f"{NEW}?ledger_id={journey.ledger}#manual-{ref}")
+    page.wait(
+        f'!window.TicketboxManualDrafts.read({json.dumps(ref)}) '
+        '&& document.querySelector("[data-manual-draft-scope]")?.dataset.manualDraftState === "editing"'
+    )
+    assert page.js(observed_fields) == fresh
 
 
 def test_j5_ocr_item_diff_keeps_occ_and_edge_lost_ack_reconciles_or_blocks_conflict(journey: Journey, browser_page: BrowserPage) -> None:

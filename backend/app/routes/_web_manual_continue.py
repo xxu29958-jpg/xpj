@@ -205,6 +205,7 @@ def reconcile_manual_result(
     raw_values: dict,
     payload_builder,
     origin: dict[str, str],
+    continue_entry: bool,
 ) -> JSONResponse:
     receipt, stored_fp = read_manual_creation_receipt_and_fingerprint(
         db, tenant_id=selected_id, device_id=auth.device_id, client_ref=client_ref
@@ -222,6 +223,12 @@ def reconcile_manual_result(
         return JSONResponse({"status": "conflict"}, headers={"Cache-Control": "no-store"})
     if not matches_manual_request_fingerprint(payload, stored_fp):
         return JSONResponse({"status": "conflict"}, headers={"Cache-Control": "no-store"})
+    continued_values = {}
+    if continue_entry:
+        continued_values = {
+            "currency_code": normalize_currency_code(str(raw_values.get("currency_code") or "")),
+            "merchant": str(raw_values.get("merchant") or "").strip(),
+        }
     current = resolve_expense(db, selected_id, f"local:{client_ref}", device_id=auth.device_id)
     detail_href = flow_href(f"/web/expenses/{current.id}/edit", ledger_id=selected_id, **origin) if current else None
     tf = fresh_manual_time_form(db, selected_id)
@@ -232,6 +239,7 @@ def reconcile_manual_result(
             "status": "matched",
             "ack": manual_creation_ack(json.loads(draft_scope_raw), client_ref, receipt),
             "next_client_ref": uuid4().hex,
+            **continued_values,
             "spent_at": tf["wall_time"] if tf else "",
             "time_form": tf,
             "saved_summary": f"{label} · {(receipt.merchant or '').strip() or '未填写商家'}",

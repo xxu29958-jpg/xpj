@@ -58,7 +58,15 @@
       return record;
     }
 
-    function save(scope, ref, phase, values, serverResult = "") {
+    function savedAfterSave(previous, phase, afterSave) {
+      if (phase === "editing") return "";
+      if (previous && previous.phase !== "editing") {
+        return previous.afterSave === "continue" ? "continue" : "";
+      }
+      return afterSave === "continue" ? "continue" : "";
+    }
+
+    function save(scope, ref, phase, values, serverResult = "", afterSave = "") {
       const next = {version: 1, scope: scopeValue(scope), clientRef: ref, phase,
         values: fieldValues(values), updatedAt: Date.now()};
       if (!["editing", "submitted", "blocked"].includes(phase)) throw Error("invalid_draft_phase");
@@ -68,6 +76,8 @@
       } else if (phase === "blocked" && (serverResult === "rejected" || previous?.serverResult === "rejected")) {
         next.serverResult = "rejected";
       }
+      const mode = savedAfterSave(previous, phase, afterSave);
+      if (mode) next.afterSave = mode;
       if (previous && !matches(previous.scope, next.scope)) throw Error("draft_binding_changed");
       if (previous && previous.phase !== "editing" && serverResult !== "rejected") {
         if (phase === "editing" || JSON.stringify(fieldValues(previous.values)) !== JSON.stringify(next.values)) {

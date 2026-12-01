@@ -291,9 +291,9 @@
     shelf.hidden = records.length === 0 && unreadableCount === 0 && unattributableErrorCount === 0;
   }
 
-  function persist(nextPhase) {
+  function persist(nextPhase, afterSave = "") {
     if (retained && !drafts.read(currentRef)) throw Error("draft_removed");
-    const record = drafts.save(scope, currentRef, nextPhase, values());
+    const record = drafts.save(scope, currentRef, nextPhase, values(), "", afterSave);
     retained = true;
     window.history.replaceState(null, "", draftHref(record));
     return record;
@@ -378,6 +378,7 @@
     fd.set("client_ref", ref);
     fd.set("draft_scope", JSON.stringify(record.scope));
     fd.set("draft_values", JSON.stringify(record.values));
+    if (record.afterSave === "continue") fd.set("after_save", "continue");
     fd.set("csrf_token", form.elements.namedItem("csrf_token")?.value || "");
     const ledger = form.elements.namedItem("ledger_id")?.value || "";
     if (ledger) fd.set("ledger_id", ledger);
@@ -580,11 +581,21 @@
     }
   });
 
-  function isInlineContinueSubmit(event) {
-    return Boolean(
-      nextBtn && event.submitter === nextBtn &&
-      !form.elements.namedItem("original_file")?.value && typeof window.fetch === "function"
-    );
+  function submittedRetryRecord() {
+    if (phase !== "submitted") return null;
+    const record = drafts.read(currentRef);
+    if (!record || !drafts.matches(record.scope, scope)) throw Error("draft_missing");
+    showValues(record.values);
+    return record;
+  }
+
+  function wantsContinue(event, record) {
+    return record ? record.afterSave === "continue" : Boolean(nextBtn && event.submitter === nextBtn);
+  }
+
+  function isInlineContinueSubmit(continueIntent) {
+    return Boolean(continueIntent && !form.elements.namedItem("original_file")?.value &&
+      typeof window.fetch === "function");
   }
 
   function canSubmitForm() {
@@ -596,14 +607,11 @@
       event.preventDefault();
       return;
     }
-    const inlineContinue = isInlineContinueSubmit(event);
     try {
-      if (phase === "submitted") {
-        const record = drafts.read(currentRef);
-        if (!record || !drafts.matches(record.scope, scope)) throw Error("draft_missing");
-        showValues(record.values);
-      }
-      persist("submitted");
+      const record = submittedRetryRecord();
+      const continueIntent = wantsContinue(event, record);
+      const inlineContinue = isInlineContinueSubmit(continueIntent);
+      persist("submitted", continueIntent ? "continue" : "");
       phase = "submitted";
       posting = true;
       readOnly(true);
@@ -616,6 +624,11 @@
       if (inlineContinue) {
         event.preventDefault();
         void submitInlineContinue(epoch, currentRef);
+      } else if (continueIntent) {
+        // The submit buttons are locked before the browser constructs the native request.
+        form.addEventListener("formdata", nativeEvent => {
+          nativeEvent.formData.set("after_save", "continue");
+        }, {once: true});
       }
     } catch (_) {
       event.preventDefault();
