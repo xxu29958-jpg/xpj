@@ -8,11 +8,12 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.errors import AppError, PathTraversalError
-from app.models import Expense
+from app.models import Expense, ExpenseItem
 from app.services.category_preference_service import ensure_category_preference_for_name
 from app.services.currency_binding_service import resolve_write_capability
 from app.services.duplicate_service import mark_duplicate_status
@@ -67,6 +68,7 @@ class PendingEnrichmentResult:
     row_version: int | None
     ocr_notice: str | None = None
     ocr_attempts: tuple[dict, ...] = ()
+    items_checked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,13 +80,36 @@ class _PreparedEnrichment:
     ocr_run: OcrRun
 
 
-def _enrichment_occ_snapshot(expense: Expense) -> tuple[tuple[str, object], ...]:
-    """Snapshot user-visible facts while excluding the derived thumbnail cache."""
-    return tuple(
+def _enrichment_occ_snapshot(expense: Expense, db: Session | None = None) -> tuple[object, ...]:
+    """Snapshot user-visible facts (including line items) while excluding the derived thumbnail cache."""
+    cols = tuple(
         (column.key, getattr(expense, column.key))
         for column in Expense.__table__.columns
         if column.key not in _ENRICHMENT_NON_OCC_COLUMNS
     )
+    if db is None or expense.id is None:
+        return cols
+    items = tuple(
+        (
+            item.position,
+            item.kind,
+            item.name,
+            item.quantity_text,
+            item.unit_price_cents,
+            item.amount_cents,
+            item.category,
+            item.is_ocr_draft,
+        )
+        for item in db.scalars(
+            select(ExpenseItem)
+            .where(
+                ExpenseItem.tenant_id == expense.tenant_id,
+                ExpenseItem.expense_id == expense.id,
+            )
+            .order_by(ExpenseItem.position, ExpenseItem.id)
+        )
+    )
+    return cols, items
 
 
 def _checkpoint(callback: Callable[[], None] | None) -> None:
@@ -210,7 +235,7 @@ def _verify_extraction_source(expense: Expense, prepared: _PreparedEnrichment) -
 def _apply_extractions(db: Session, expense: Expense, prepared: _PreparedEnrichment,
                        timezone_name: str | None) -> bool:
     """Stage draft fields and immutable facts under the caller's apply locks."""
-    occ_snapshot = _enrichment_occ_snapshot(expense)
+    occ_snapshot = _enrichment_occ_snapshot(expense, db)
     pre_claim_row_version = getattr(prepared, "predecessor_row_version", None)
     if pre_claim_row_version is None:
         pre_claim_row_version = expense.row_version or 1
@@ -253,7 +278,7 @@ def _apply_extractions(db: Session, expense: Expense, prepared: _PreparedEnrichm
     ensure_category_preference_for_name(db, tenant_id=expense.tenant_id, name=expense.category)
     if expense.amount_cents is not None or expense.merchant or expense.expense_time is not None:
         mark_duplicate_status(db, expense)
-    return _enrichment_occ_snapshot(expense) != occ_snapshot
+    return _enrichment_occ_snapshot(expense, db) != occ_snapshot
 
 
 def _apply_enrichment(
@@ -308,6 +333,7 @@ def _apply_enrichment(
             row_version=result_row_version,
             ocr_notice=prepared.ocr_run.notice,
             ocr_attempts=tuple(asdict(attempt) for attempt in prepared.ocr_run.attempts),
+            items_checked=True,
         )
         _commit_result(db, task, result)
         if thumbnail_to_publish is not None:

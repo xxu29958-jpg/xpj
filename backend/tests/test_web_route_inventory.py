@@ -219,6 +219,7 @@ _WEB_ROUTE_CLASSIFICATION: dict[tuple[str, str], Classification] = {
     # Expense edit / confirmed fact correction
     ("GET", "/web/expenses/new"): "local-only-rendering",
     ("GET", "/web/expenses/new/result"): "local-only-rendering",
+    ("POST", "/web/expenses/new/result"): "local-only-rendering",
     ("POST", "/web/expenses/new"): "writer-only",
     ("GET", "/web/expenses/{expense_id}/edit"): "local-only-rendering",
     ("GET", "/web/expenses/{expense_id}/confirmation/{command_key}"): "local-only-rendering",

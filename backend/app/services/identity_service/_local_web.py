@@ -52,6 +52,7 @@ class LocalWebIdentityPreview:
     account_name: str
     ledgers: tuple[LocalWebLedger, ...]
     selected_ledger_id: str
+    claim_generation: int = 1
 
 
 def installation_web_identity_present(db: Session) -> bool:
@@ -110,7 +111,11 @@ def resolve_installation_web_account_id(db: Session) -> int:
     return account.id
 
 
-def preview_installation_web_identity(db: Session) -> LocalWebIdentityPreview:
+def preview_installation_web_identity(
+    db: Session,
+    *,
+    preferred_ledger_id: str | None = None,
+) -> LocalWebIdentityPreview:
     """Resolve the one installation Account and its current live memberships."""
 
     claim, account = _installation_identity(db)
@@ -140,7 +145,11 @@ def preview_installation_web_identity(db: Session) -> LocalWebIdentityPreview:
             "本机身份当前没有可访问的账本，请先完成身份修复。",
             status_code=409,
         )
+    preferred = (preferred_ledger_id or "").strip()
     selected = next(
+        (ledger.ledger_id for ledger in ledgers if ledger.ledger_id == preferred),
+        None,
+    ) or next(
         (ledger.ledger_id for ledger in ledgers if ledger.is_installation_default),
         ledgers[0].ledger_id,
     )
@@ -150,6 +159,7 @@ def preview_installation_web_identity(db: Session) -> LocalWebIdentityPreview:
         account_name=account.display_name,
         ledgers=ledgers,
         selected_ledger_id=selected,
+        claim_generation=claim.generation,
     )
 
 
@@ -247,11 +257,18 @@ def connect_installation_web_identity(
     ledger_id: str,
     pairing_attempt_id: str,
     pairing_attempt_secret: str,
+    expected_claim_generation: int | None = None,
 ) -> PairingResult:
     """Create or recover one local browser Device/session in one transaction."""
 
     lock_bootstrap_owner_transaction(db)
     claim = _unique_installation_claim(db, for_update=True)
+    if expected_claim_generation is not None and claim.generation != expected_claim_generation:
+        raise AppError(
+            "local_identity_target_changed",
+            "本机身份已更新，请刷新后重新核对。",
+            status_code=409,
+        )
     account, ledger, _ = _lock_installation_target(
         db,
         claim=claim,

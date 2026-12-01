@@ -84,6 +84,7 @@ internal class LedgerScreenChromeState(
     var showManualSheet by mutableStateOf(showManualSheet)
     var showLedgerTools by mutableStateOf(showLedgerTools)
     var showBulkEdit by mutableStateOf(showBulkEdit)
+    var continueManualEntry by mutableStateOf(false)
     var lastManualCreation by mutableStateOf<Expense?>(null)
 }
 
@@ -101,9 +102,11 @@ private fun LedgerScreenEffects(
 ) {
     LaunchedEffect(state.manualCreateResult) {
         if (state.manualCreateResult != null) {
-            chromeState.showManualSheet = false
             chromeState.lastManualCreation = state.manualCreateResult
-            actions.onManualCreateSettled()
+            if (!chromeState.continueManualEntry) {
+                chromeState.showManualSheet = false
+                actions.onManualCreateSettled()
+            }
         }
     }
     LaunchedEffect(state.batchDone) {

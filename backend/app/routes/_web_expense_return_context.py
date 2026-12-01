@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from urllib.parse import urlencode
 from uuid import UUID
 
-from fastapi import Form
+from fastapi import Form, Request
 
 from app.routes._web_pending_filters import PENDING_FILTERS
 from app.services.currency_common import supported_currency_codes
@@ -93,12 +93,14 @@ class ExpenseReturnContext:
     return_duplicate_expense_id: str = ""
     return_category_draft_ref: str = ""
     return_category_receipt_key: str = ""
+    return_batch_ids: str = ""
 
     def as_kwargs(self) -> dict[str, str]:
         return asdict(self)
 
 
 def expense_return_query_context(
+    request: Request,
     return_to: str = "",
     return_after: str = "",
     return_month: str = "",
@@ -153,10 +155,12 @@ def expense_return_query_context(
         return_duplicate_expense_id=return_duplicate_expense_id,
         return_category_draft_ref=return_category_draft_ref,
         return_category_receipt_key=return_category_receipt_key,
+        return_batch_ids=request.query_params.get("return_batch_ids", ""),
     )
 
 
-def expense_return_form_context(
+async def expense_return_form_context(
+    request: Request,
     return_to: str = Form(default=""),
     return_after: str = Form(default=""),
     return_month: str = Form(default=""),
@@ -184,6 +188,7 @@ def expense_return_form_context(
     return_category_draft_ref: str = Form(default=""),
     return_category_receipt_key: str = Form(default=""),
 ) -> ExpenseReturnContext:
+    form_data = await request.form()
     return ExpenseReturnContext(
         return_to=return_to,
         return_after=return_after,
@@ -211,6 +216,7 @@ def expense_return_form_context(
         return_duplicate_expense_id=return_duplicate_expense_id,
         return_category_draft_ref=return_category_draft_ref,
         return_category_receipt_key=return_category_receipt_key,
+        return_batch_ids=str(form_data.get("return_batch_ids", "")),
     )
 
 
@@ -402,6 +408,15 @@ def _confirmed_return_params(origin: dict[str, str]) -> dict[str, str]:
     return params
 
 
+def _clean_batch_ids(raw: str) -> str:
+    seen: dict[str, None] = {}
+    for part in (raw or "").split(","):
+        clean = _payment_expense_id(part)
+        if clean:
+            seen[clean] = None
+    return ",".join(seen)
+
+
 def edit_context_params(return_to: str, **origin: str) -> dict[str, str]:
     """Keep a validated origin attached while the user remains in edit."""
     token = clean_return_to(return_to)
@@ -418,6 +433,8 @@ def edit_context_params(return_to: str, **origin: str) -> dict[str, str]:
     elif token:
         list_params = return_context_params(token, **origin)
         kept = {"return_to": token, **{_EDIT_KEY_BY_LIST_KEY[key]: value for key, value in list_params.items()}}
+        if token == "pending" and (batch_ids := _clean_batch_ids(origin.get("return_batch_ids", ""))):
+            kept["return_batch_ids"] = batch_ids
     else:
         kept = {}
     return {**kept, **(_review_origin(origin) or _receipt_origin(origin))}

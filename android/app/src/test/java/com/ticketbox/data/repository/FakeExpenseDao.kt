@@ -73,6 +73,22 @@ internal class FakeExpenseDao(
             .sortedByDescending { it.expenseTime ?: it.confirmedAt ?: it.createdAt }
     }
 
+    override fun observeNextUnfilteredPendingId(ledgerId: String, confirmedId: Long) =
+        kotlinx.coroutines.flow.flow {
+            emit(getPending(ledgerId).mapNotNull { it.serverId }.firstOrNull { it != confirmedId })
+        }
+
+    override fun observeBestPendingInChunk(
+        ledgerId: String,
+        confirmedId: Long,
+        batchChunk: List<Long>,
+    ) = kotlinx.coroutines.flow.flow {
+        val allowed = batchChunk.toSet()
+        val best = getPending(ledgerId)
+            .firstOrNull { it.serverId != null && it.serverId != confirmedId && it.serverId in allowed }
+        emit(best?.serverId?.let { com.ticketbox.data.local.PendingQueueCandidate(it, best.createdAt) })
+    }
+
     override suspend fun getPending(ledgerId: String): List<ExpenseEntity> {
         return expenses.values
             .filter { it.ledgerId == ledgerId && it.status == "pending" }
@@ -96,6 +112,9 @@ internal class FakeExpenseDao(
 
     override suspend fun localRowIdForClientRef(ledgerId: String, clientRef: String): Long? =
         expenses.values.firstOrNull { it.ledgerId == ledgerId && it.clientRef == clientRef }?.id
+
+    override suspend fun findByClientRef(ledgerId: String, clientRef: String): ExpenseEntity? =
+        expenses.values.firstOrNull { it.ledgerId == ledgerId && it.clientRef == clientRef }
 
     override suspend fun deleteByLocalId(id: Long) {
         val removed = expenses.remove(id)

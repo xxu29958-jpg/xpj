@@ -435,6 +435,14 @@ def test_route_pair_web_coverage_is_complete_and_gated(monkeypatch) -> None:
     save_ops = mod._route_ops(routes[("POST", "/web/expenses/{expense_id}/save")])
     assert "edit_expense_submission" in save_ops
     assert "update_expense" not in save_ops
+    verifier_key = ("POST", "/web/expenses/new/result")
+    verifier_ops = mod._route_ops(routes[verifier_key])
+    assert {
+        "matches_manual_request_fingerprint",
+        "read_manual_creation_receipt_and_fingerprint",
+    } <= verifier_ops
+    assert "create_manual_expense" not in verifier_ops
+    assert "receipt verifier" in mod.WEB_ONLY_ROUTES[" ".join(verifier_key)]
 
     # The thin-route contract is structural, not an alias/name-intersection
     # heuristic: moving writes and commit ownership back into the handler reds.

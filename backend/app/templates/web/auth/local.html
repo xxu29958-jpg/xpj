@@ -9,6 +9,7 @@
   {% if not download_mode %}
   {{ csrf_field|safe }}
   <input type="hidden" name="next" value="{{ next_url }}">
+  {% if identity.claim_generation is defined and identity.claim_generation is not none %}<input type="hidden" name="expected_claim_generation" value="{{ identity.claim_generation }}">{% endif %}
   {% endif %}
   <fieldset class="product-field">
     <legend>选择账本</legend>

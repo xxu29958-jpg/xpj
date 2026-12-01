@@ -50,7 +50,8 @@ import com.ticketbox.security.SessionCredentialAdapter
 import com.ticketbox.security.StoredSessionToken
 import com.ticketbox.viewmodel.FundsViewModel
 import java.lang.reflect.Proxy
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.flow
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import retrofit2.HttpException
@@ -72,9 +73,22 @@ internal class FundsEditorFixture(context: Context) : AutoCloseable {
             devicePublicId = "50000000-0000-4000-8000-000000000004", accountName = "测试成员", ledgerId = "family",
             ledgerName = "测试账本", deviceName = "测试设备", role = "owner", boundAt = "2026-10-19T08:00:00Z"),
     )
+    private var nextAccessGate: CompletableDeferred<Unit>? = null
+    var accessBlocked: Boolean = false
+        private set
     private val sessions = fundsProxy<LocalSessionStore> { method -> when (method) {
         "currentSession" -> session
-        "observeSession" -> flowOf(session)
+        "observeSession" -> flow {
+            nextAccessGate?.also { nextAccessGate = null }?.let { gate ->
+                accessBlocked = true
+                try {
+                    gate.await()
+                } finally {
+                    accessBlocked = false
+                }
+            }
+            emit(session)
+        }
         "hasPersistedSessionState" -> true
         else -> error("Unexpected session method: $method")
     } }
@@ -87,6 +101,12 @@ internal class FundsEditorFixture(context: Context) : AutoCloseable {
         SessionCredentialAdapter(sessions), provider, RepositoryGraphOutbox(outbox, OutboxAdapterGraph()))).fundsRepository
 
     fun model(expenseId: Long? = null) = FundsViewModel(repository, expenseId)
+
+    /** Holds exactly the next new access collector until the returned gate is completed. */
+    fun blockNextAccess(): CompletableDeferred<Unit> = CompletableDeferred<Unit>().also { gate ->
+        check(nextAccessGate == null && !accessBlocked) { "An access collector is already blocked" }
+        nextAccessGate = gate
+    }
 
     /** One real dispatch of the frozen original; the synthetic server answers with [FundsEditorNetwork.reply]. */
     suspend fun deliver() = OutboxDrainEngine(outbox, listOf(FundsCommandDispatcher(LedgerRequestGuard(provider))), maxAttempts = 1).drainOnce()

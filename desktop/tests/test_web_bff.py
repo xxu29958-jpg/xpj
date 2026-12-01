@@ -123,10 +123,13 @@ def test_relay_forwards_content_range_on_partial_responses() -> None:
     from backend_manager.web_bff import BridgeContext, relay
 
     class _PartialHandler(http.server.BaseHTTPRequestHandler):
+        received_headers: dict[str, str] = {}
+
         def log_message(self, *_args: object) -> None:
             pass
 
         def do_GET(self) -> None:
+            _PartialHandler.received_headers = {k.casefold(): v for k, v in self.headers.items()}
             body = b"partial-slice"
             self.send_response(206)
             self.send_header("Content-Type", "application/octet-stream")
@@ -147,9 +150,12 @@ def test_relay_forwards_content_range_on_partial_responses() -> None:
             ),
             method="GET",
             raw_target="/web",
-            client_headers={"Range": "bytes=0-13"},
+            client_headers={
+                "Range": "bytes=0-13",
+                "X-Ticketbox-Manager-Origin": "http://spoofed.invalid:99999",
+            },
             body=b"",
-            manager_origin="http://127.0.0.1:8799",
+            manager_origin="http://127.0.0.1:54321",
         )
     finally:
         server.shutdown()
@@ -161,3 +167,5 @@ def test_relay_forwards_content_range_on_partial_responses() -> None:
     assert headers["content-range"] == "bytes 0-13/100"
     assert headers["accept-ranges"] == "bytes"
     assert response.body == b"partial-slice"
+    assert _PartialHandler.received_headers["x-ticketbox-desktop-bridge"] == "v1"
+    assert _PartialHandler.received_headers["x-ticketbox-manager-origin"] == "http://127.0.0.1:54321"

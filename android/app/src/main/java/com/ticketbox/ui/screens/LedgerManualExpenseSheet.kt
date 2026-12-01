@@ -53,11 +53,13 @@ data class ManualExpenseSheetState(
     val ledgerHomeCurrency: CurrencyCode = initialCurrency,
     val errorMessage: String? = null,
     val editable: Boolean = true,
+    val continued: Boolean = false,
 )
 
 data class ManualExpenseSheetActions(
     val onCreate: (ExpenseDraft) -> Unit,
     val onDismiss: () -> Unit,
+    val onCreateAndContinue: ((ExpenseDraft) -> Unit)? = null,
 )
 
 data class ManualExpenseSheetInitials(
@@ -156,13 +158,6 @@ fun ManualExpenseSheet(
         )
     }
 
-    fun submitDraft() {
-        submitManualExpenseDraft(state.editable, state.saving, ::draftOrMessage) { draft ->
-            message = null
-            actions.onCreate(draft)
-        }
-    }
-
     val fieldsEnabled = state.editable && !state.saving
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -172,11 +167,11 @@ fun ManualExpenseSheet(
             subtitle = stringResource(R.string.ledger_manual_sheet_subtitle),
             actions = {
                 ManualExpenseActionSlot(
+                    state = state,
+                    actions = actions,
                     feedbackMessage = message ?: state.errorMessage,
-                    saving = state.saving,
-                    editable = state.editable,
-                    onDismiss = actions.onDismiss,
-                    onSubmit = ::submitDraft,
+                    draft = ::draftOrMessage,
+                    onClearMessage = { message = null },
                 )
             },
         ) {
@@ -189,7 +184,7 @@ fun ManualExpenseSheet(
                 onAmountChange = { amountText = it },
                 options = ExpenseCurrencyFieldOptions(
                     enabled = fieldsEnabled,
-                    autoFocusAmount = false,
+                    autoFocusAmount = state.continued,
                     showFxHint = false,
                     showSectionTitle = false,
                     supportingText = stringResource(R.string.ledger_manual_amount_supporting_text),
@@ -276,29 +271,48 @@ private fun submitManualExpenseDraft(
 
 @Composable
 private fun ManualExpenseActionSlot(
+    state: ManualExpenseSheetState,
+    actions: ManualExpenseSheetActions,
     feedbackMessage: String?,
-    saving: Boolean,
-    editable: Boolean,
-    onDismiss: () -> Unit,
-    onSubmit: () -> Unit,
+    draft: () -> ExpenseDraft?,
+    onClearMessage: () -> Unit,
 ) {
+    val statusText = feedbackMessage ?: stringResource(R.string.journey_manual_saved).takeIf { state.continued }
+    val statusTone = if (feedbackMessage != null) MessageTone.Danger else MessageTone.Success
     AppSheetActionFeedback(
         state = AppSheetActionFeedbackState(
-            statusMessage = feedbackMessage,
-            statusTone = MessageTone.Danger,
+            statusMessage = statusText,
+            statusTone = statusTone,
         ),
         primary = AppSheetAction(
-            text = if (saving) {
+            text = if (state.saving) {
                 stringResource(R.string.ledger_manual_saving_button)
             } else {
                 stringResource(R.string.ledger_manual_save_button)
             },
             icon = Icons.Filled.Check,
-            enabled = editable && !saving,
-            onClick = onSubmit,
+            enabled = state.editable && !state.saving,
+            onClick = {
+                submitManualExpenseDraft(state.editable, state.saving, draft) {
+                    onClearMessage()
+                    actions.onCreate(it)
+                }
+            },
         ),
+        secondary = actions.onCreateAndContinue?.let { cont ->
+            AppSheetAction(
+                text = stringResource(R.string.journey_manual_continue),
+                enabled = state.editable && !state.saving,
+                onClick = {
+                    submitManualExpenseDraft(state.editable, state.saving, draft) {
+                        onClearMessage()
+                        cont(it)
+                    }
+                },
+            )
+        },
     )
-    androidx.compose.material3.TextButton(onClick = onDismiss, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
+    androidx.compose.material3.TextButton(onClick = actions.onDismiss, enabled = !state.saving, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.common_cancel))
     }
 }

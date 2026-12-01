@@ -36,6 +36,7 @@ from app.services.expense_service import (
     reject_expense,
     update_expense,
 )
+from app.services.expense_service._ocr_facts import has_proven_no_diff_ocr_version_chain
 
 ALLOWED_ACTIONS = frozenset({"set_category", "set_merchant", "reject", "confirm_ready", "keep_duplicate"})
 
@@ -99,6 +100,21 @@ def _validate_bulk_request(
     return unique_expense_ids, category_clean, merchant_clean
 
 
+def _effective_bulk_row_version(
+    db: Session, row, expected_row_version: int
+) -> int | None:
+    if row.row_version == expected_row_version:
+        return expected_row_version
+    if has_proven_no_diff_ocr_version_chain(
+        db,
+        row,
+        from_row_version=expected_row_version,
+        to_row_version=row.row_version,
+    ):
+        return row.row_version
+    return None
+
+
 def apply_review_bulk(
     db: Session,
     *,
@@ -152,11 +168,13 @@ def apply_review_bulk(
             row = rows_by_id.get(expense_id)
             if row is None:
                 continue
-            expected_row_version = expected_row_version_by_id[expense_id]
-            if row.row_version != expected_row_version:
+            effective_version = _effective_bulk_row_version(
+                db, row, expected_row_version_by_id[expense_id]
+            )
+            if effective_version is None:
                 result.bump(SKIP_REASON_STALE)
                 continue
-            handler(db, row, tenant_id, expected_row_version, result)
+            handler(db, row, tenant_id, effective_version, result)
 
         if action == "reject" and result.success_ids:
             # A selected row may itself reference another selected row as a

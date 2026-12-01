@@ -44,14 +44,15 @@ import com.ticketbox.ui.design.asTextStyle
 
 @Composable
 internal fun ExpenseConfirmationScreen(receipt: ExpenseConfirmationReceipt, ledgerName: String,
-    onOpenBill: () -> Unit, onCompleted: () -> Unit) {
+    onOpenBill: () -> Unit, onCompleted: () -> Unit, onNextPending: (() -> Unit)? = null) {
     BackHandler(onBack = onCompleted)
     AppPageScrollableColumn(
         chrome = AppScrollablePageChrome(AppPageChrome(AppPageRole.Edit, hasBottomBar = false),
             contentWidth = AppAdaptiveContentWidth.Secondary,
             verticalArrangement = Arrangement.spacedBy(AppSpacing.sectionGap)),
         bottomBar = { AppFloatingActionBar {
-            AppPrimaryButton(stringResource(R.string.expense_confirmation_return), modifier = Modifier.fillMaxWidth(), onClick = onCompleted)
+            val label = if (onNextPending == null) R.string.expense_confirmation_return else R.string.journey_review_next
+            AppPrimaryButton(stringResource(label), modifier = Modifier.fillMaxWidth(), onClick = onNextPending ?: onCompleted)
         } },
     ) {
         AppBackButton(stringResource(R.string.expense_edit_loading_back_button), onClick = onCompleted)
@@ -68,6 +69,9 @@ internal fun ExpenseConfirmationScreen(receipt: ExpenseConfirmationReceipt, ledg
         }
         ExpenseConfirmationAmount(receipt)
         Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.smallGap)) {
+            if (onNextPending != null) {
+                AppSecondaryButton(stringResource(R.string.expense_confirmation_return), modifier = Modifier.fillMaxWidth(), onClick = onCompleted)
+            }
             AppSecondaryButton(stringResource(R.string.expense_confirmation_view), leadingIcon = Icons.Filled.ReceiptLong,
                 modifier = Modifier.fillMaxWidth(), onClick = onOpenBill)
             Text(stringResource(R.string.expense_confirmation_current), color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -5,7 +5,7 @@
     <string name="qr_camera_unavailable">未能使用相机。可在系统设置中允许小票夹使用相机，也可以继续手动输入。</string>
     <string name="qr_scan_pairing">扫一扫连接</string>
     <string name="qr_scan_invitation">扫一扫加入</string>
-    <string name="qr_pairing_invalid">这不是有效的连接二维码。家庭邀请请从“加入家庭账本”扫码。</string>
+    <string name="qr_pairing_invalid">请核对连接地址和八位连接码。家庭邀请请从“加入家庭账本”扫码。</string>
     <string name="qr_pairing_ready">已填入连接信息，请确认服务器：%1$s</string>
     <string name="qr_invitation_description">加入家庭账本二维码</string>
     <string name="qr_pairing_description">连接自己的设备二维码</string>

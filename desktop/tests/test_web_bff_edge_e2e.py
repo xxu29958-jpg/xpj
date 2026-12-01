@@ -723,3 +723,105 @@ def test_real_edge_loads_manager_page_external_assets_and_initial_refresh(tmp_pa
         "homeLinkDisplay": "none",
         "stylesheetCount": 1,
     }
+
+
+_BFF_MANUAL_CONTINUE_PROBE = """
+(() => {
+  if (globalThis.__continueDone) return globalThis.__continueDone;
+  if (document.readyState !== "complete") return undefined;
+  if (location.pathname !== "/web/expenses/new") {
+    if ((location.pathname === "/web" || location.pathname === "/web/pending") && !globalThis.__navigatedNew) {
+      globalThis.__navigatedNew = true;
+      location.href = "/web/expenses/new";
+    }
+    return undefined;
+  }
+  const form = document.querySelector("[data-manual-draft-scope]");
+  if (!form || form.dataset.manualDraftState !== "editing") return undefined;
+  if (!globalThis.__continueSubmitted) {
+    globalThis.__continueSubmitted = true;
+    globalThis.__firstRef = form.elements.namedItem("client_ref").value;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const resp = await origFetch(input, init);
+      if (init?.method === "POST") {
+        globalThis.__postStatus = resp.status;
+        globalThis.__postJson = await resp.clone().json().catch(() => null);
+      }
+      return resp;
+    };
+    const setVal = (name, val) => {
+      const el = form.elements.namedItem(name);
+      el.value = val;
+      el.dispatchEvent(new Event("input", {bubbles: true}));
+    };
+    setVal("amount_major", "23.40");
+    setVal("merchant", "桌面桥咖啡");
+    form.querySelector("button[data-manual-next-entry]").click();
+    return undefined;
+  }
+  const curRef = form.elements.namedItem("client_ref").value;
+  if (!globalThis.__postJson || curRef === globalThis.__firstRef) return undefined;
+  globalThis.__continueDone = JSON.stringify({
+    status: globalThis.__postStatus,
+    firstRef: globalThis.__firstRef,
+    ackRef: globalThis.__postJson.ack?.clientRef,
+    nextRef: globalThis.__postJson.next_client_ref,
+    formRef: curRef,
+    firstRetained: window.TicketboxManualDrafts.read(globalThis.__firstRef),
+    banner: document.querySelector("[data-manual-saved-text]")?.textContent || "",
+  });
+  return globalThis.__continueDone;
+})()
+"""
+
+
+def test_real_edge_bff_manual_continue_returns_ack_and_next_ref_with_single_expense(
+    tmp_path: Path,
+    real_backend: RealBackend,
+) -> None:
+    edge = discover_edge_executable()
+    assert edge is not None, "Microsoft Edge is required for the Desktop BFF continue gate"
+    stores = CredentialStores()
+    controller = make_controller(real_backend.port, stores)
+    manager = make_manager(controller)
+    manager_origin = f"http://127.0.0.1:{manager.server_address[1]}"
+
+    with _serving(manager):
+        status, _ = manager_post_json(
+            manager.server_address[1],
+            "/api/product/pair",
+            {"pairing_code": real_backend.fresh_pairing_code()},
+            origin=manager_origin,
+        )
+        assert status == 200
+        value = evaluate_page(
+            edge,
+            profile=tmp_path / "edge-bff-manual-continue",
+            prepare_url=lambda attempt: manager.prepare_web_bootstrap(tmp_path / f"continue-bootstrap-{attempt}.html"),
+            width=1180,
+            height=760,
+            expression=_BFF_MANUAL_CONTINUE_PROBE,
+            document_url_prefix=manager.expected_origin + "/web",
+            result_timeout=20.0,
+        )
+
+    assert isinstance(value, str)
+    probe = json.loads(value)
+    assert probe["status"] == 200
+    assert probe["ackRef"] == probe["firstRef"]
+    assert probe["nextRef"] == probe["formRef"] and probe["nextRef"] != probe["firstRef"]
+    assert probe["firstRetained"] is None
+    assert "桌面桥咖啡" in probe["banner"] and "23.40" in probe["banner"]
+
+    req = urllib.request.Request(
+        f"{real_backend.origin}/api/expenses/confirmed?page_size=50",
+        headers={
+            "Authorization": f"Bearer {real_backend.app_token}",
+            "X-Ledger-ID": real_backend.owner_ledger_id,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        confirmed = json.loads(resp.read())["items"]
+    matching = [row["root"] for row in confirmed if row["root"]["merchant"] == "桌面桥咖啡"]
+    assert len(matching) == 1 and matching[0]["amount_cents"] == 2340

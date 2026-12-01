@@ -1,6 +1,10 @@
 package com.ticketbox.data.local
 
+import androidx.datastore.core.okio.OkioStorage
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.PreferencesSerializer
+import okio.FileSystem
+import okio.Path.Companion.toOkioPath
 import com.ticketbox.domain.model.BackgroundSettings
 import com.ticketbox.domain.model.BackgroundSource
 import com.ticketbox.domain.model.BackgroundTransform
@@ -99,7 +103,7 @@ class BackgroundSettingsDataStoreTest {
         val file = File(dir, "background.preferences_pb")
         val dataStore = PreferenceDataStoreFactory.create(
             scope = this,
-            produceFile = { file },
+            storage = OkioStorage(FileSystem.SYSTEM, PreferencesSerializer) { file.toOkioPath() },
         )
         return BackgroundSettingsDataStore(dataStore)
     }

@@ -66,6 +66,8 @@ import com.ticketbox.viewmodel.updateSplitIncluded
 internal data class ExpenseEditExitActions(
     val onBack: () -> Unit,
     val onCompleted: (adviceInputsChanged: Boolean) -> Unit,
+    val onOpenNextPending: ((Long, Boolean) -> Unit)? = null,
+    val scopedBatchIds: List<Long> = emptyList(),
 )
 
 @Composable

@@ -2,15 +2,22 @@
 {% set page_surface = 'tertiary' %}
 {% set page_title = '保存结果' %}
 {% extends "base.html" %}
+{% block task_return_text %}<span data-task-return-label>{{ task_return_label }}</span>{% endblock %}
 {% block title %}保存结果 — 小票夹{% endblock %}
 {% block content %}
-<section class="expense-confirmation">
+{% set _conflict = receipt_conflict|default(false) %}
+{% set _verify = receipt_verify|default(false) %}
+<section class="expense-confirmation" data-manual-result-surface
+  data-original-href="{{ manual_original_href|default('') }}"
+  data-settled-href="{{ manual_settled_href|default('') }}"
+  data-settled-label="{{ manual_settled_label|default('返回流水') }}">
   {% if receipt %}
   <div class="expense-confirmation-heading" role="status">
-    <span class="expense-confirmation-mark"><svg width="36" height="36" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#check"/></svg></span>
-    <h1>这笔记录，已保存</h1>
+    <span class="expense-confirmation-mark"{% if _conflict or _verify %} hidden{% endif %}><svg width="36" height="36" aria-hidden="true"><use href="/static/shared/vendor/lucide/icons.svg#check"/></svg></span>
+    <h1 data-manual-result-heading>{{ '这份草稿与已保存回执不一致，尚未保存' if _conflict else ('正在核对草稿与保存回执…' if _verify else '这笔记录，已保存') }}</h1>
     <p>{{ receipt.merchant or '未填写商家' }} · {{ selected_ledger_name }}</p>
   </div>
+  <p data-manual-result-warning role="status" class="product-feedback product-feedback--warning"{% if not _conflict %} hidden{% endif %}>当前浏览器草稿与该提交编号首次保存的命令不一致，原输入仍保留在此浏览器。请返回原稿核对，或另记一笔。</p>
   <div class="product-surface">
     <p>{{ '创建时已入账' if receipt.status == 'confirmed' else '创建时待核对，尚未入账' }}</p>
     {% if receipt_amount is not none %}
@@ -22,7 +29,7 @@
   </div>
   <p>这里保留首次创建时的结果。后续修改请在当前账单中查看。</p>
   {% else %}
-  <h1>还未核实保存结果</h1>
+  <h1 data-manual-result-heading>还未核实保存结果</h1>
   <p class="product-feedback product-feedback--warning" role="status">没有读到首次创建回执，不能据此判断没有保存。原稿仍保留，请返回继续核实。</p>
   {% endif %}
   {% if manual_detail_href %}
@@ -33,7 +40,8 @@
   </a>
   {% endif %}
   <div class="expense-confirmation-actions">
-    <a class="product-button product-button--primary" href="{{ task_return_href }}">{{ '完成并返回' if receipt else '返回原稿' }}</a>
+    {% if _verify %}<a data-manual-result-continue class="product-button" hidden>继续记下一笔</a>{% endif %}
+    <a data-manual-result-primary-action class="product-button product-button--primary" href="{{ task_return_href }}">{{ '返回原稿' if (not receipt or _conflict or _verify) else '完成并返回' }}</a>
   </div>
 </section>
 {% endblock %}

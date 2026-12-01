@@ -54,11 +54,14 @@ internal class PendingEnrichmentObserver(
         start(receipt, restoring = false)
     }
 
-    fun restore(receipts: List<PendingUploadReceipt>) {
+    val pausedTaskIds: Set<String> get() = paused.keys.toSet()
+
+    fun restore(receipts: List<PendingUploadReceipt>, resumeIds: Set<String> = emptySet()) {
         val pendingIds = receipts.map { it.expenseId }.toSet()
         // A new upload can finish before it appears in the list; keep its active observation.
         val trackedIds = paused.values.map { it.expenseId } + listOfNotNull(latestFeedback?.expenseId)
         trackedIds.filterNot { it in pendingIds }.distinct().forEach { clear(it) }
+        if (resumeIds.isNotEmpty() && canObserve()) retryPaused(resumeIds)
         receipts.forEach { start(it, restoring = true) }
     }
 
@@ -74,13 +77,12 @@ internal class PendingEnrichmentObserver(
         job.start()
     }
 
-    fun retryPaused() {
+    fun retryPaused(ids: Set<String> = pausedTaskIds) {
         if (!canObserve()) {
             clear()
             return
         }
-        val receipts = paused.values.toList()
-        paused.clear()
+        val receipts = ids.mapNotNull(paused::remove)
         receipts.forEach {
             observed.remove(it.enrichmentTaskPublicId)
             track(it)

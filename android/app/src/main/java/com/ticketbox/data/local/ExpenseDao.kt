@@ -23,6 +23,11 @@ data class ConfirmedStreamSnapshot(
 
 data class DebtReadProtection(val epoch: Long, val directTokens: Set<String>, val outboxToken: String?)
 
+data class PendingQueueCandidate(
+    val serverId: Long,
+    val createdAt: String,
+)
+
 /**
  * v0.4-alpha1 multi-ledger contract:
  *
@@ -358,6 +363,41 @@ interface ExpenseDao : BudgetReadProtectionDao, ExpenseFactQueryCacheDao, Expens
     )
     suspend fun getPending(ledgerId: String): List<ExpenseEntity>
 
+    @Query("""SELECT serverId FROM expenses WHERE ledgerId = :ledgerId AND status = 'pending'
+        AND serverId IS NOT NULL AND serverId != :confirmedId
+        ORDER BY createdAt DESC, serverId DESC LIMIT 1""")
+    fun observeNextUnfilteredPendingId(
+        ledgerId: String,
+        confirmedId: Long,
+    ): Flow<Long?>
+
+    @Query("""SELECT serverId, createdAt FROM expenses WHERE ledgerId = :ledgerId AND status = 'pending'
+        AND serverId IS NOT NULL AND serverId != :confirmedId AND serverId IN (:batchChunk)
+        ORDER BY createdAt DESC, serverId DESC LIMIT 1""")
+    fun observeBestPendingInChunk(
+        ledgerId: String,
+        confirmedId: Long,
+        batchChunk: List<Long>,
+    ): Flow<PendingQueueCandidate?>
+
+    fun observeNextPendingId(
+        ledgerId: String,
+        confirmedId: Long,
+        filterByBatch: Boolean = false,
+        batchIds: List<Long> = emptyList(),
+    ): Flow<Long?> {
+        if (!filterByBatch) return observeNextUnfilteredPendingId(ledgerId, confirmedId)
+        val chunks = batchIds.distinct().chunked(SQLITE_BINDING_CHUNK_SIZE)
+        if (chunks.isEmpty()) return kotlinx.coroutines.flow.flowOf(null)
+        return kotlinx.coroutines.flow.combine(
+            chunks.map { chunk -> observeBestPendingInChunk(ledgerId, confirmedId, chunk) },
+        ) { candidates ->
+            candidates.filterNotNull()
+                .maxWithOrNull(compareBy<PendingQueueCandidate> { it.createdAt }.thenBy { it.serverId })
+                ?.serverId
+        }
+    }
+
     @Query(
         "SELECT * FROM expenses WHERE ledgerId = :ledgerId AND serverId = :serverId LIMIT 1",
     )
@@ -385,6 +425,9 @@ interface ExpenseDao : BudgetReadProtectionDao, ExpenseFactQueryCacheDao, Expens
      */
     @Query("SELECT id FROM expenses WHERE ledgerId = :ledgerId AND clientRef = :clientRef LIMIT 1")
     suspend fun localRowIdForClientRef(ledgerId: String, clientRef: String): Long?
+
+    @Query("SELECT * FROM expenses WHERE ledgerId = :ledgerId AND clientRef = :clientRef LIMIT 1")
+    suspend fun findByClientRef(ledgerId: String, clientRef: String): ExpenseEntity?
 
     @Insert
     suspend fun insert(expense: ExpenseEntity): Long
@@ -422,7 +465,12 @@ interface ExpenseDao : BudgetReadProtectionDao, ExpenseFactQueryCacheDao, Expens
             // the source of truth and would self-heal next sync, but the UI
             // shows the stale snapshot until then). Same-version writes are
             // allowed — identical token means identical server payload.
-            update(expense.withPreservedAccountingTime(existing).withPreservedStreamProjection(existing).copy(id = existing.id))
+            update(
+                expense
+                    .withPreservedAccountingTime(existing)
+                    .withPreservedStreamProjection(existing)
+                    .copy(id = existing.id, clientRef = expense.clientRef ?: existing.clientRef),
+            )
             return true
         }
         return false
@@ -463,7 +511,10 @@ interface ExpenseDao : BudgetReadProtectionDao, ExpenseFactQueryCacheDao, Expens
                 acceptedServerIds += serverId
             } else if (expense.rowVersion >= existing.rowVersion) {
                 // Same monotonic guard as upsertByServerIdForLedger.
-                updates += expense.withPreservedAccountingTime(existing).withPreservedStreamProjection(existing).copy(id = existing.id)
+                updates += expense
+                    .withPreservedAccountingTime(existing)
+                    .withPreservedStreamProjection(existing)
+                    .copy(id = existing.id, clientRef = expense.clientRef ?: existing.clientRef)
                 acceptedServerIds += serverId
             }
         }

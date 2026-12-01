@@ -42,10 +42,16 @@ class BindingQrHandoffTest {
         val registry = ScanResultRegistry()
         val binds = mutableListOf<Pair<String, String>>()
         showScreen(registry, false, binds)
+        val matchingLink = "https://family.example.com/web/auth/login#pairing=12345678"
         compose.onNodeWithText("扫一扫连接").performClick()
         compose.runOnIdle {
             registry.reply(Activity.RESULT_OK, Intent().putExtra(Intents.Scan.RESULT,
-                "https://family.example.com/web/auth/login#pairing=12345678"))
+                "https://another.example.com/web/auth/login#pairing=87654321"))
+        }
+        compose.onNodeWithText("连接账本").assertIsNotEnabled()
+        compose.onNodeWithText("扫一扫连接").performClick()
+        compose.runOnIdle {
+            registry.reply(Activity.RESULT_OK, Intent().putExtra(Intents.Scan.RESULT, matchingLink))
         }
         compose.onNodeWithText("绑定码").assertTextContains("12345678")
         compose.onNodeWithText("扫一扫连接").performScrollTo().performClick()
@@ -55,6 +61,9 @@ class BindingQrHandoffTest {
         compose.runOnIdle { registry.reply(Activity.RESULT_OK, Intent().putExtra(Intents.Scan.RESULT, "not a connection")) }
         compose.onNodeWithText("绑定码").assertTextContains("12345678")
         compose.runOnIdle { check(binds.isEmpty()) }
+        compose.onNodeWithText("连接账本").assertIsNotEnabled()
+        compose.onNodeWithText("扫一扫连接").performScrollTo().performClick()
+        compose.runOnIdle { registry.reply(Activity.RESULT_OK, Intent().putExtra(Intents.Scan.RESULT, matchingLink)) }
         compose.onNodeWithText("连接账本").assertIsDisplayed().performClick()
         compose.runOnIdle { check(binds.single() == ("https://family.example.com" to "12345678")) }
     }
@@ -119,7 +128,7 @@ class BindingQrHandoffTest {
         compose.setContent {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
                 TicketboxTheme(skin = AppSkin.Default) {
-                    BindServerScreen(false, null, pending, ServerUrlEntryConfig("https://old.example.com", false),
+                    BindServerScreen(false, null, pending, ServerUrlEntryConfig("https://family.example.com", false),
                         BindServerActions(onBind = { server, code -> binds += server to code },
                             onJoinWithInvitation = {}, onAbandonPendingEnrollment = onAbandon))
                 }

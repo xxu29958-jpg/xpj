@@ -3,6 +3,8 @@ package com.ticketbox.viewmodel
 import androidx.annotation.StringRes
 import androidx.lifecycle.viewModelScope
 import com.ticketbox.R
+import com.ticketbox.domain.model.DuplicateStatusValues
+import com.ticketbox.domain.model.pendingNeedsAmount
 import com.ticketbox.domain.model.CurrencyCode
 import com.ticketbox.domain.model.Expense
 import com.ticketbox.domain.model.ExpenseDraft
@@ -53,11 +55,20 @@ fun PendingViewModel.openDuplicateAction(expense: Expense) {
     loadReviewInput(PendingSheet.Duplicate(expense))
 }
 
-fun PendingViewModel.openBulkConfirm() {
+fun PendingViewModel.openBulkConfirm(expenseIds: Set<Long>? = null) {
     dismissUndoable()
     if (blockReadOnlyWrite()) return
     reviewSkippedIds.clear()
-    _uiState.update { it.copy(activeSheet = PendingSheet.BulkConfirm, message = null, reviewRemaining = 0) }
+    _uiState.update { state ->
+        val items = state.items.filter { expenseIds == null || it.id in expenseIds }
+        val sheet = PendingSheet.BulkConfirm(
+            candidates = items.filter { pendingPrimaryReviewAction(it) == PendingPrimaryReviewAction.Confirm &&
+                it.id !in commandRowsByExpense && it.id !in state.actionInProgressIds },
+            missingAmountSkipCount = items.count(::pendingNeedsAmount),
+            duplicateSkipCount = items.count { it.duplicateStatus == DuplicateStatusValues.SUSPECTED },
+        )
+        state.copy(activeSheet = sheet, message = null, reviewRemaining = 0)
+    }
 }
 
 fun PendingViewModel.closeSheet() {
@@ -154,8 +165,9 @@ fun PendingViewModel.confirmReadyExpenses() {
     if (blockReadOnlyWrite(closeSheet = true)) return
     val state = _uiState.value
     if (state.bulkConfirm.running) return
-    val ready = state.items.filter { pendingPrimaryReviewAction(it) == PendingPrimaryReviewAction.Confirm &&
-        it.id !in commandRowsByExpense }
+    val sheet = state.activeSheet as? PendingSheet.BulkConfirm ?: return
+    val present = state.items.mapTo(mutableSetOf()) { it.id }
+    val ready = sheet.candidates.filter { it.id in present && it.id !in commandRowsByExpense && it.id !in state.actionInProgressIds }
     if (ready.isEmpty()) {
         _uiState.update { it.copy(message = UiText.res(R.string.pending_review_bulk_none_ready)) }
         return

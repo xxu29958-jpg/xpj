@@ -956,7 +956,7 @@ class LedgerBatchActionsTest {
 // passing as the wall-clock moves past that month.
 private const val FIXTURE_MONTH = "2026-05"
 
-private data class ManualCreateBehavior(
+internal data class ManualCreateBehavior(
     val failure: Throwable? = null,
     val pendingSync: Boolean = false,
     val accountingTime: ExpenseAccountingTime? = null,
@@ -1015,7 +1015,7 @@ class LedgerMonthResolutionTest {
     }
 }
 
-private class FakeLedgerActions(
+internal class FakeLedgerActions(
     expenses: List<Expense>,
     private val canModify: Boolean = true,
     private val batchResult: BatchApplyResult? = null,

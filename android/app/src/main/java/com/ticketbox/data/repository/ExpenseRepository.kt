@@ -29,6 +29,8 @@ import com.ticketbox.domain.model.RepaymentDraft
 import com.ticketbox.domain.model.ServerSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * Compatibility facade for the existing Android repository entrypoint.
@@ -337,6 +339,23 @@ class ExpenseRepository internal constructor(
 
     override fun captureDeferredLedgerBinding(): LogicalSessionBinding? =
         core.ledgerRequestGuard.captureLogicalBinding()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal fun observeNextPendingId(
+        binding: LogicalSessionBinding,
+        confirmedId: Long,
+        scopedBatchIds: List<Long> = emptyList(),
+    ): Flow<Long?> =
+        observeLedgerAccess().flatMapLatest { access ->
+            if (access?.binding == binding) {
+                core.expenseDao.observeNextPendingId(
+                    binding.ledgerId,
+                    confirmedId,
+                    filterByBatch = scopedBatchIds.isNotEmpty(),
+                    batchIds = scopedBatchIds,
+                )
+            } else flowOf(null)
+        }
 
     internal fun observeLedgerAccess(): Flow<LedgerAccessContext?> = core.apiProvider.observeActiveLedgerAccess()
 

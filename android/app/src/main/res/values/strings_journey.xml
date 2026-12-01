@@ -1,0 +1,10 @@
+<resources>
+    <string name="journey_bulk_overflow">另有 %1$d 张</string>
+    <string name="journey_capture_bulk">核对并批量确认本批</string>
+    <string name="journey_capture_review">立即核对本批</string>
+    <string name="journey_review_next">继续核对下一张</string>
+    <string name="journey_pairing_paste">粘贴连接信息</string>
+    <string name="journey_manual_continue">再记一笔</string>
+    <string name="journey_manual_discard">清空重填</string>
+    <string name="journey_manual_saved">上一笔已保存，继续记下一笔</string>
+</resources>

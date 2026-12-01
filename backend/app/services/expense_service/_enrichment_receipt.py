@@ -70,7 +70,7 @@ def stage_enrichment_receipt(task: BackgroundTask | None, result) -> None:
     if task is None:
         return
     summary = asdict(result)
-    for key in ("ocr_notice", "ocr_attempts"):
+    for key in ("ocr_notice", "ocr_attempts", "items_checked"):
         if not summary.get(key):
             summary.pop(key, None)
     task.result_summary_json = json.dumps(summary, ensure_ascii=False, separators=(",", ":"), sort_keys=True)

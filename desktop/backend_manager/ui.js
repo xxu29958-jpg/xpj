@@ -529,8 +529,63 @@ async function productAction(work) {
   }
 }
 
+const PAIRING_CODE_ONLY_RE = /^(?:(?:设备)?(?:连接码|绑定码)\s*[:：]?\s*)?([0-9\s-]*)$/;
+const PAIRING_URL_TOKEN_RE = /[a-z][a-z0-9+.-]*:\/\/[\x21-\x7e]+/gi;
+const PAIRING_HANDOFF_CODE_RE = /(?:^|[^\d])(\d{8}|\d{4}[ \t-]\d{4})(?:$|[^\d])/g;
+const PAIRING_HANDOFF_LABEL_RE = /^(?:[\s，；:：-]|地址|服务地址|设备|连接码|绑定码)*$/;
+const DESKTOP_PAIRING_ORIGIN_MISMATCH = "粘贴的连接信息属于其他地址，未填入绑定码。请直接使用这台电脑生成的 8 位绑定码。";
+
+function parseOriginUrl(token) {
+  try {
+    const url = new URL(token);
+    if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) return url;
+  } catch (_error) {}
+  return null;
+}
+
+function extractHandoffUrlCode(url, raw, token) {
+  if (raw === token && url.pathname === "/web/auth/login" && !url.search) {
+    return /^#pairing=(\d{8})$/.exec(url.hash)?.[1] || null;
+  }
+  if (url.pathname !== "/" || url.search || url.hash) return null;
+  const rest = raw.replace(token, " ");
+  const codes = Array.from(rest.matchAll(PAIRING_HANDOFF_CODE_RE), (m) => m[1]);
+  if (codes.length !== 1) return null;
+  return PAIRING_HANDOFF_LABEL_RE.test(rest.replace(codes[0], " ")) ? codes[0].replace(/\D/g, "") : null;
+}
+
+function allowedDesktopPairingOrigins() {
+  const origins = new Set([window.location.origin]);
+  const ownerOrigin = latestStatus && latestStatus.owner_url ? parseOriginUrl(latestStatus.owner_url)?.origin : null;
+  if (ownerOrigin) origins.add(ownerOrigin);
+  return origins;
+}
+
+function parseDesktopPairingInput(raw) {
+  const text = String(raw || "").trim();
+  if (text.length > 2048) return {kind: "invalid"};
+  const bare = PAIRING_CODE_ONLY_RE.exec(text);
+  if (bare) {
+    const digits = bare[1].replace(/\D/g, "");
+    return digits.length <= 8 ? {kind: "code", code: digits} : {kind: "invalid"};
+  }
+  const urls = text.match(PAIRING_URL_TOKEN_RE) || [];
+  const url = urls.length === 1 ? parseOriginUrl(urls[0]) : null;
+  if (!url) return {kind: "invalid"};
+  if (!allowedDesktopPairingOrigins().has(url.origin)) return {kind: "mismatch"};
+  const code = extractHandoffUrlCode(url, text, urls[0]);
+  return code ? {kind: "code", code} : {kind: "invalid"};
+}
+
 async function pairProduct() {
-  const code = $("pairingCodeInput").value.trim();
+  const input = $("pairingCodeInput");
+  const parsed = parseDesktopPairingInput(input.value);
+  if (parsed.kind === "mismatch") {
+    setMessage("productError", DESKTOP_PAIRING_ORIGIN_MISMATCH);
+    return;
+  }
+  const code = parsed.kind === "code" ? parsed.code : "";
+  if (/^\d{8}$/.test(code) && input.value !== code) input.value = code;
   if (!/^\d{8}$/.test(code)) {
     setMessage("productError", "请输入 8 位设备绑定码。");
     return;
@@ -569,6 +624,40 @@ document.addEventListener("change", (event) => {
     productSession && $("ledgerSelect").value !== productSession.ledger_id
   );
   renderProduct();
+});
+
+document.addEventListener("input", (event) => {
+  const input = $("pairingCodeInput");
+  if (event.target !== input) return;
+  const parsed = parseDesktopPairingInput(input.value);
+  if (parsed.kind === "code") {
+    if (parsed.code !== input.value) input.value = parsed.code;
+    setMessage("productError", "");
+  } else if (parsed.kind === "mismatch") {
+    setMessage("productError", DESKTOP_PAIRING_ORIGIN_MISMATCH);
+  }
+});
+
+const BUTTON_ID_HANDLERS = Object.freeze({
+  pairAction: pairProduct,
+  switchAction: switchProductLedger,
+  unpairAction: unpairProduct,
+  importExportAction: openImportExport
+});
+
+document.addEventListener("click", (event) => {
+  const button = event.target && event.target.closest ? event.target.closest("button") : null;
+  if (!button || button.disabled) return;
+  const handler = BUTTON_ID_HANDLERS[button.id];
+  if (handler) void handler();
+  else if (button.dataset.action) void act(button.dataset.action, button);
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.target === $("pairingCodeInput") && event.key === "Enter" && !$("pairAction").disabled) {
+    event.preventDefault();
+    void pairProduct();
+  }
 });
 
 async function refresh(refreshDeadlineMs = STATUS_REFRESH_DEADLINE_MS) {

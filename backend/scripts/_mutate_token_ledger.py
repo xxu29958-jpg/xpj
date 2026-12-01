@@ -86,8 +86,10 @@ RISKS: frozenset[str] = frozenset({"low", "medium", "high"})
 # instead of silently aging. Bump these forward when you do the review.
 RISK_REVIEW_BY: dict[str, date] = {
     "low": date(2027, 5, 31),
-    "medium": date(2026, 11, 30),
-    "high": date(2026, 11, 30),
+    # 2026-12-01: defensively re-walked all 5 high / 42 medium routes through
+    # their registered handlers, shared service invariants, and live table owners.
+    "medium": date(2027, 5, 31),
+    "high": date(2027, 2, 28),
 }
 
 
@@ -118,41 +120,83 @@ class Exempt:
 _PAIR_BIND = (
     "devices",
     "auth_tokens",
+    "upload_links",
     "pairing_codes",
+    "pairing_attempt_failures",
     "device_enrollment_attempts",
     "desktop_activation_attempts",
 )
 _DESKTOP_ACTIVATE = ("auth_tokens", "devices", "desktop_activation_attempts")
-_BOOTSTRAP_IDENTITY = (
+_BOOTSTRAP_OWNER = (
     "accounts",
     "ledgers",
     "ledger_members",
     "devices",
     "auth_tokens",
+    "upload_links",
+    "pairing_codes",
+    "invitations",
+    "bootstrap_secret_consumptions",
+)
+_INSTALLATION_OWNER_BOOTSTRAP = (
+    "accounts",
+    "ledgers",
+    "ledger_members",
+    "devices",
     "pairing_codes",
     "bootstrap_secret_consumptions",
     "installation_owner_claims",
 )
-_ACCEPT_INVITE = ("ledger_members", "invitations", "auth_tokens")
+_ACCEPT_INVITE = (
+    "accounts",
+    "devices",
+    "auth_tokens",
+    "device_enrollment_attempts",
+    "ledger_members",
+    "invitations",
+    "ledger_audit_logs",
+)
 _SWITCH = ("auth_tokens", "devices")
-_DEVICE_REVOKE = ("devices", "auth_tokens")
-_DEVICE_CLEANUP = ("devices", "auth_tokens", "upload_links")
-_PUBLIC_UPLOAD = ("expenses", "upload_link_daily_usage", "upload_link_remote_attempts")
+_DEVICE_REVOKE = ("devices", "auth_tokens", "upload_links", "pairing_codes")
+_DEVICE_CLEANUP = (
+    "devices",
+    "auth_tokens",
+    "upload_links",
+    "pairing_codes",
+    "upload_link_daily_usage",
+    "upload_link_remote_attempts",
+)
+_PUBLIC_UPLOAD = ("expenses", "background_tasks", "upload_link_daily_usage", "upload_link_remote_attempts")
 _UPLOAD_LINKS = ("upload_links",)
 _IMPORT_CREATE = ("csv_import_batches", "csv_import_rows")
-_IMPORT_APPLY = ("expenses", "csv_import_batches", "csv_import_rows")
-_RULES_APPLY = ("expenses", "rule_application_batches", "rule_application_changes")
-_LEARNING_PRUNE = ("algorithm_decisions", "ledger_learning_events", "ocr_facts")
+_IMPORT_APPLY = (
+    "expenses",
+    "csv_import_batches",
+    "csv_import_rows",
+    "csv_import_events",
+    "tags",
+    "expense_tags",
+    "background_tasks",
+)
+_RULES_APPLY = ("expenses", "expense_revisions", "rule_application_batches", "rule_application_changes")
+_LEARNING_PRUNE = ("algorithm_decisions", "ledger_learning_events", "ocr_facts", "app_meta")
 _SUGGESTION_EVENT = ("algorithm_decisions", "ledger_learning_events")
-_ADVISOR_WRITE = ("budget_advisor_audit_logs", "budget_advisor_quota_locks")
+_ADVISOR_WRITE = ("budget_advisor_audit_logs", "budget_advisor_quota_locks", "app_meta")
 _LEDGER_CREATE = ("ledgers", "ledger_members")
 _LEDGER_ARCHIVE = ("ledgers", "ledger_audit_logs")
-_OWNER_TRANSFER = ("ledger_members", "ledgers")
+_OWNER_TRANSFER = ("ledger_members", "ledgers", "ledger_audit_logs")
 _ALGO_DECISIONS = ("algorithm_decisions",)
 _INCOME_PLAN = ("monthly_income_plans",)
 _RECURRING = ("recurring_items",)
 _MERCHANT_CATALOG = ("merchant_catalog",)
-_BILL_SPLIT = ("bill_split_invitations",)
+_BILL_SPLIT_TRANSITION = ("bill_split_invitations", "ledger_audit_logs")
+_BILL_SPLIT_ACCEPT = (
+    "bill_split_invitations",
+    "expenses",
+    "expense_revisions",
+    "ledger_audit_logs",
+    "debts",
+)
 _SPLIT_CHANGE_RESOLUTION = ("bill_split_change_proposals", "api_idempotency_keys")
 _DASHBOARD = ("dashboard_card_preferences",)
 _DEBTS = ("debts",)
@@ -169,9 +213,9 @@ ALLOWLIST: dict[str, Exempt] = {
     # predecessor with rotation grace, and commits the activation receipt.
     "POST /api/auth/desktop/activate": Exempt("session_rotation", "identity", _DESKTOP_ACTIVATE, "medium"),
     "POST /api/app/upload-screenshot": Exempt("create_row", "expenses", ("expenses",)),
-    "POST /api/bootstrap/owner": Exempt("session_rotation", "identity", _BOOTSTRAP_IDENTITY, "medium"),
+    "POST /api/bootstrap/owner": Exempt("session_rotation", "identity", _BOOTSTRAP_OWNER, "medium"),
     "POST /api/bootstrap/installation-owner": Exempt(
-        "session_rotation", "identity", _BOOTSTRAP_IDENTITY, "medium"
+        "session_rotation", "identity", _INSTALLATION_OWNER_BOOTSTRAP, "medium"
     ),
     "POST /api/bootstrap/pairing-codes": Exempt("create_row", "identity", ("pairing_codes",)),
     # ADR-0049 slice 1: external/manual Debt create. No prior row to version;
@@ -182,8 +226,11 @@ ALLOWLIST: dict[str, Exempt] = {
     "POST /api/debt-bills": Exempt("create_row", "debts", ("debt_bill_captures", "api_idempotency_keys")),
     # New account identity has no predecessor token. Existing Debt adoption
     # additionally carries and locks its reviewed Debt version in AccountCreate.
-    "POST /api/funds/accounts": Exempt("create_row", "funds",
-        ("financial_accounts", "account_movements", "credit_facilities", "debts", "api_idempotency_keys"), "high"),
+    "POST /api/funds/accounts": Exempt(
+        "create_row", "funds",
+        ("financial_accounts", "account_movements", "credit_facilities", "debts", "goals", "api_idempotency_keys"),
+        "high",
+    ),
     # ADR-0049 §D: debt-bill OCR transient parse — reads the uploaded screenshot,
     # runs the vision provider, returns suggested repayment terms to prefill the
     # create-debt form. Pure read-modify-emit: writes NO db row (the image is not
@@ -238,8 +285,8 @@ ALLOWLIST: dict[str, Exempt] = {
     "POST /api/ledgers/{ledger_id}/devices/{public_id}/revoke": Exempt("terminal_flag_flip", "identity", _DEVICE_REVOKE, "medium"),
     # issue #65 slice A: owner-facing app-token twin of the loopback
     # /owner/devices/{public_id}/delete entry below. Hard-deletes a REVOKED
-    # device + its in-scope auth_tokens AND upload_links (delete_device purges
-    # links too — hence _DEVICE_CLEANUP, not revoke's _DEVICE_REVOKE). Device
+    # device, its auth/link rows and link throttle children, and clears terminal
+    # recovery-pairing references — hence _DEVICE_CLEANUP, not _DEVICE_REVOKE. Device
     # has no row_version; the revoked-first precondition is re-asserted at delete
     # time, so there is no fold to fence → exempt.
     "POST /api/ledgers/{ledger_id}/devices/{public_id}/delete": Exempt("terminal_flag_flip", "identity", _DEVICE_CLEANUP, "medium"),
@@ -286,9 +333,9 @@ ALLOWLIST: dict[str, Exempt] = {
     "POST /api/admin/upload-links/{public_id}/extend": Exempt("admin_single_writer", "identity", _UPLOAD_LINKS),
 
     # --- /api lifecycle terminal / append-only flows ---
-    "POST /api/bill-splits/{public_id}/accept": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT, "medium"),
-    "POST /api/bill-splits/{public_id}/reject": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT),
-    "POST /api/bill-splits/{public_id}/cancel": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT),
+    "POST /api/bill-splits/{public_id}/accept": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT_ACCEPT, "medium"),
+    "POST /api/bill-splits/{public_id}/reject": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT_TRANSITION),
+    "POST /api/bill-splits/{public_id}/cancel": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT_TRANSITION),
     "POST /api/expenses/{expense_id}/suggestions/{decision_public_id}/accept": Exempt(
         "append_only_fact", "learning", _SUGGESTION_EVENT
     ),
@@ -380,10 +427,10 @@ ALLOWLIST: dict[str, Exempt] = {
         "governance_action", "identity", ("invitations",)
     ),
     "POST /api/ledgers/{ledger_id}/members/{member_id}/disable": Exempt(
-        "governance_action", "identity", ("ledger_members",), "medium"
+        "governance_action", "identity", ("ledger_members", "ledger_audit_logs"), "medium"
     ),
     "POST /api/ledgers/{ledger_id}/members/{member_id}/role": Exempt(
-        "governance_action", "identity", ("ledger_members",), "medium"
+        "governance_action", "identity", ("ledger_members", "ledger_audit_logs"), "medium"
     ),
     "POST /api/ledgers/{ledger_id}/members/{member_id}/transfer-owner": Exempt(
         "governance_action", "identity", _OWNER_TRANSFER, "high"
@@ -393,9 +440,9 @@ ALLOWLIST: dict[str, Exempt] = {
     "PUT /api/dashboard/cards": Exempt("upsert_bucket", "budget", _DASHBOARD),
 
     # --- /web mutate forms / create / batch / terminal ---
-    "POST /web/bill-splits/{public_id}/accept": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT, "medium"),
-    "POST /web/bill-splits/{public_id}/cancel": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT),
-    "POST /web/bill-splits/{public_id}/reject": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT),
+    "POST /web/bill-splits/{public_id}/accept": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT_ACCEPT, "medium"),
+    "POST /web/bill-splits/{public_id}/cancel": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT_TRANSITION),
+    "POST /web/bill-splits/{public_id}/reject": Exempt("terminal_flag_flip", "bill_split", _BILL_SPLIT_TRANSITION),
     "POST /web/dashboard/cards/reset": Exempt("upsert_bucket", "budget", _DASHBOARD),
     "POST /web/dashboard/cards/save": Exempt("upsert_bucket", "budget", _DASHBOARD),
     "POST /web/family/invitations": Exempt("create_row", "identity", ("invitations",)),
@@ -403,10 +450,10 @@ ALLOWLIST: dict[str, Exempt] = {
         "governance_action", "identity", ("invitations",)
     ),
     "POST /web/family/members/{member_id}/disable": Exempt(
-        "governance_action", "identity", ("ledger_members",), "medium"
+        "governance_action", "identity", ("ledger_members", "ledger_audit_logs"), "medium"
     ),
     "POST /web/family/members/{member_id}/role": Exempt(
-        "governance_action", "identity", ("ledger_members",), "medium"
+        "governance_action", "identity", ("ledger_members", "ledger_audit_logs"), "medium"
     ),
     "POST /web/family/members/{member_id}/transfer-owner": Exempt(
         "governance_action", "identity", _OWNER_TRANSFER, "high"
@@ -419,7 +466,9 @@ ALLOWLIST: dict[str, Exempt] = {
     # CARRY expected_row_version and are auto-detected carriers.
     "POST /web/debt-goals/create": Exempt("create_row", "goals", ("goals", "debt_goal_links")),
     "POST /web/import/preview": Exempt("create_row", "imports", _IMPORT_CREATE),
-    "POST /web/import/confirm": Exempt("batch_db_write", "imports", _IMPORT_APPLY, "medium"),
+    # Deprecated compatibility submit: validates ledger write scope, discards
+    # the legacy payload, and redirects to the server-owned batch upload.
+    "POST /web/import/confirm": Exempt("read_only_compute", "imports", (), "medium"),
     "POST /web/import/{public_id}/apply": Exempt("batch_db_write", "imports", _IMPORT_APPLY, "medium"),
     "POST /web/income-plans/create": Exempt("create_row", "budget", _INCOME_PLAN),
     # ADR-0038 create_row: this creates a named query with no predecessor token.
@@ -464,7 +513,7 @@ ALLOWLIST: dict[str, Exempt] = {
     "POST /owner/algorithm-versions/policy": Exempt("admin_single_writer", "learning", ("app_meta",), "medium"),
     # Locks the original event and appends one withdrawal; retries do not edit or duplicate it.
     "POST /owner/algorithm-versions/withdraw-feedback": Exempt("append_only_fact", "learning", ("ledger_learning_events",), "medium"),
-    "POST /owner/devices/{public_id}/delete": Exempt("terminal_flag_flip", "owner_console", _DEVICE_REVOKE, "medium"),
+    "POST /owner/devices/{public_id}/delete": Exempt("terminal_flag_flip", "owner_console", _DEVICE_CLEANUP, "medium"),
     "POST /owner/devices/{public_id}/rename": Exempt("admin_single_writer", "owner_console", ("devices",)),
     "POST /owner/devices/{public_id}/revoke": Exempt("terminal_flag_flip", "owner_console", _DEVICE_REVOKE),
     # ADR-0027: idempotent upsert of the ECB reference-rate bucket (keyed by
@@ -502,9 +551,7 @@ ALLOWLIST: dict[str, Exempt] = {
     # commands. Devices recheck eligibility under the identity lifecycle lock;
     # AI rows use their own stored retention window. No editable row-version fact.
     "POST /owner/settings/maintenance/run": Exempt(
-        "batch_db_write", "maintenance", _DEVICE_CLEANUP + (
-            "pairing_codes", "upload_link_daily_usage", "upload_link_remote_attempts", "budget_advisor_audit_logs",
-        ), "medium",
+        "batch_db_write", "maintenance", _DEVICE_CLEANUP + ("budget_advisor_audit_logs",), "medium",
     ),
     "POST /owner/upload-links": Exempt("create_row", "owner_console", _UPLOAD_LINKS),
     "POST /owner/upload-links/{public_id}/delete": Exempt("terminal_flag_flip", "owner_console", _UPLOAD_LINKS),

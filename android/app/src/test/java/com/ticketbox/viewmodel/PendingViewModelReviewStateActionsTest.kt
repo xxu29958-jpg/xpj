@@ -44,6 +44,7 @@ internal class PendingViewModelReviewStateActionsTest : PendingViewModelReviewTe
         val vm = pendingViewModel(fake)
         advanceUntilIdle()
 
+        vm.openBulkConfirm()
         vm.confirmReadyExpenses()
         advanceUntilIdle()
 
@@ -78,6 +79,7 @@ internal class PendingViewModelReviewStateActionsTest : PendingViewModelReviewTe
         val vm = pendingViewModel(fake)
         advanceUntilIdle()
 
+        vm.openBulkConfirm()
         vm.confirmReadyExpenses()
         advanceUntilIdle()
 
@@ -104,6 +106,7 @@ internal class PendingViewModelReviewStateActionsTest : PendingViewModelReviewTe
         val vm = pendingViewModel(fake)
         advanceUntilIdle()
 
+        vm.openBulkConfirm()
         vm.confirmReadyExpenses()
         advanceUntilIdle()
 
@@ -129,6 +132,7 @@ internal class PendingViewModelReviewStateActionsTest : PendingViewModelReviewTe
         val vm = pendingViewModel(fake)
         advanceUntilIdle()
 
+        vm.openBulkConfirm()
         vm.confirmReadyExpenses()
         advanceUntilIdle()
 
@@ -161,6 +165,7 @@ internal class PendingViewModelReviewStateActionsTest : PendingViewModelReviewTe
         val vm = pendingViewModel(fake)
         advanceUntilIdle()
 
+        vm.openBulkConfirm()
         vm.confirmReadyExpenses()
         advanceUntilIdle()
 

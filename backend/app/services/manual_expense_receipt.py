@@ -41,6 +41,26 @@ def _manual_request_fingerprint(payload: ExpenseManualCreateRequest) -> str:
     )
 
 
+def _legacy_crlf_manual_fingerprint(payload: ExpenseManualCreateRequest) -> str | None:
+    if not payload.note or "\n" not in payload.note:
+        return None
+    crlf_note = payload.note.replace("\r\n", "\n").replace("\n", "\r\n")
+    if crlf_note == payload.note:
+        return None
+    return _manual_request_fingerprint(payload.model_copy(update={"note": crlf_note}))
+
+
+def matches_manual_request_fingerprint(
+    payload: ExpenseManualCreateRequest, stored_fingerprint: str | None
+) -> bool:
+    if not stored_fingerprint:
+        return False
+    if _manual_request_fingerprint(payload) == stored_fingerprint:
+        return True
+    legacy_fp = _legacy_crlf_manual_fingerprint(payload)
+    return legacy_fp is not None and legacy_fp == stored_fingerprint
+
+
 def _manual_receipt_key(device_id: int, client_ref: str) -> str:
     # The original Expense locator remains unchanged; its maximum length exceeds
     # the shared API key column. Namespace and hash only this storage index.
@@ -66,18 +86,28 @@ def _manual_receipt(row: ApiIdempotencyKey) -> ExpenseResponse:
         raise _manual_review_error(int(resource_id) if resource_id.isdecimal() else None) from exc
 
 
-def read_manual_creation_receipt(
+def read_manual_creation_receipt_and_fingerprint(
     db: Session, *, tenant_id: str, device_id: int, client_ref: str,
-) -> ExpenseResponse | None:
-    """Read the same command receipt for a bound Web acknowledgement; never infer one."""
+) -> tuple[ExpenseResponse | None, str | None]:
+    """Read the original command receipt together with its accepted request fingerprint."""
     row = db.scalar(select(ApiIdempotencyKey).where(
         ApiIdempotencyKey.tenant_id == tenant_id,
         ApiIdempotencyKey.idempotency_key == _manual_receipt_key(device_id, client_ref),
         ApiIdempotencyKey.status == "succeeded",
     ))
     if row is None:
-        return None
+        return None, None
+    fingerprint = row.request_fingerprint or None
     try:
-        return _manual_receipt(row)
+        return _manual_receipt(row), fingerprint
     except AppError:
-        return None
+        return None, fingerprint
+
+
+def read_manual_creation_receipt(
+    db: Session, *, tenant_id: str, device_id: int, client_ref: str,
+) -> ExpenseResponse | None:
+    """Read the same command receipt for a bound Web acknowledgement; never infer one."""
+    return read_manual_creation_receipt_and_fingerprint(
+        db, tenant_id=tenant_id, device_id=device_id, client_ref=client_ref
+    )[0]

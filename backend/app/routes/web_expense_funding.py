@@ -39,7 +39,8 @@ def _render(request, db, expense_id, ledger_id, *, values=None, result="", error
     rows = [{"component_id": part.component_id, "account_public_id": part.account_public_id,
         "account_row_version": part.account_row_version, "account_name": part.account_name, "account_currency": part.currency_code,
         "expense_currency": funding.currency_code, "expense_amount": minor_amount_value(part.expense_amount_minor, funding.currency_code),
-        "account_amount": minor_amount_value(part.account_amount_minor, part.currency_code), "included_in_opening": part.included_in_opening}
+        "account_amount": minor_amount_value(part.account_amount_minor, part.currency_code), "included_in_opening": part.included_in_opening,
+        **({"account_amount_explicit": True} if part.currency_code != funding.currency_code else {})}
         for part in funding.parts if part.account_public_id is not None]
     ctx = _base_ctx(request, db=db, options=options, selected_ledger_id=ledger, page_title="付款来源")
     ctx.update(funding=funding, funding_accounts=funding_options(db, auth), money=minor_amount_label,

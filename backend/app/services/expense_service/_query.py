@@ -39,6 +39,7 @@ __all__ = [
     "list_confirmed",
     "list_expenses_by_ids",
     "list_pending",
+    "list_recent_merchants",
     "resolve_expense",
     "resolve_expense_for_mutation",
 ]
@@ -113,6 +114,37 @@ def list_pending(db: Session, tenant_id: str) -> list[Expense]:
             .order_by(Expense.created_at.desc(), Expense.id.desc())
         )
     )
+
+
+def list_recent_merchants(db: Session, tenant_id: str, *, limit: int = 8) -> list[dict[str, str]]:
+    if limit <= 0:
+        return []
+    merchant_expr = func.trim(Expense.merchant)
+    ts_expr = func.coalesce(Expense.expense_time, Expense.confirmed_at, Expense.created_at)
+    ranked = (
+        ledger_scoped_select(Expense, tenant_id)
+        .with_only_columns(
+            merchant_expr.label("merchant"),
+            Expense.category.label("category"),
+            ts_expr.label("sort_ts"),
+            Expense.id.label("sort_id"),
+            func.row_number()
+            .over(partition_by=merchant_expr, order_by=(ts_expr.desc(), Expense.id.desc()))
+            .label("rn"),
+        )
+        .where(Expense.status == "confirmed", Expense.merchant.is_not(None), merchant_expr != "")
+        .subquery()
+    )
+    rows = db.execute(
+        select(ranked.c.merchant, ranked.c.category)
+        .where(ranked.c.rn == 1)
+        .order_by(ranked.c.sort_ts.desc(), ranked.c.sort_id.desc())
+        .limit(limit)
+    ).all()
+    return [
+        {"merchant": str(merchant), "category": (str(category).strip() if category else "") or "其他"}
+        for merchant, category in rows
+    ]
 
 
 def list_expenses_by_ids(

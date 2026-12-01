@@ -17,7 +17,7 @@ class PendingSupportingPaneTest {
         assertNull(
             pendingSupportingPaneContent(
                 showsSupportingPane = false,
-                activeSheet = PendingSheet.BulkConfirm,
+                activeSheet = PendingSheet.BulkConfirm(emptyList(), 0, 0),
             ),
         )
         assertNull(
@@ -42,10 +42,10 @@ class PendingSupportingPaneTest {
     @Test
     fun expandedWidthWithAnActiveReviewShowsItAsThePersistentPane() {
         assertEquals(
-            PendingSupportingPaneContent.Review(PendingSheet.BulkConfirm),
+            PendingSupportingPaneContent.Review(PendingSheet.BulkConfirm(emptyList(), 0, 0)),
             pendingSupportingPaneContent(
                 showsSupportingPane = true,
-                activeSheet = PendingSheet.BulkConfirm,
+                activeSheet = PendingSheet.BulkConfirm(emptyList(), 0, 0),
             ),
         )
     }

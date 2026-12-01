@@ -13,9 +13,11 @@ from app.routes._web_expense_helpers import web_edit_context
 from app.routes._web_expense_return_context import ExpenseReturnContext, flow_href, return_href
 from app.routes._web_funding import review_funding_values
 from app.routes._web_money_views import _minor_amount_label
-from app.routes.web_common import _base_ctx, templates
+from app.routes._web_pending_filters import PENDING_FILTERS, matches_pending_filter
+from app.routes.web_common import _base_ctx, _expense_view, templates
+from app.services.currency_binding_service import require_runtime_home_currency_code
 from app.services.expense_review_command_service import read_expense_confirmation_receipt
-from app.services.expense_service import get_expense
+from app.services.expense_service import get_expense, list_expenses_by_ids, list_pending
 
 
 def confirmation_draft_fields(form: WebExpenseEditForm) -> dict:
@@ -57,6 +59,55 @@ def confirmation_href(expense_id: int, key: str, ledger_id: str, origin: Expense
         **replace(origin, return_to=origin.return_to or "pending", return_receipt_key="", return_receipt_expense_id="").as_kwargs())
 
 
+def _batch_scoped_pending_target(
+    db: Session, *, ledger_id: str, confirmed_expense_id: int, batch_ids_raw: str
+) -> object | None:
+    batch_ids = [
+        int(part)
+        for part in batch_ids_raw.split(",")
+        if part.isascii() and part.isdigit() and int(part) != confirmed_expense_id
+    ]
+    if not batch_ids:
+        return None
+    by_id = {
+        row.id: row
+        for row in list_expenses_by_ids(db, tenant_id=ledger_id, expense_ids=batch_ids)
+        if row.status == "pending"
+    }
+    return next((by_id[item_id] for item_id in batch_ids if item_id in by_id), None)
+
+
+def _next_pending_confirmation_href(
+    db: Session, *, ledger_id: str, confirmed_expense_id: int, origin: ExpenseReturnContext
+) -> str | None:
+    if origin.return_to != "pending":
+        return None
+    if origin.return_batch_ids:
+        target = _batch_scoped_pending_target(
+            db, ledger_id=ledger_id, confirmed_expense_id=confirmed_expense_id, batch_ids_raw=origin.return_batch_ids
+        )
+        if target is None:
+            return None
+        return flow_href(f"/web/expenses/{target.id}/edit", ledger_id=ledger_id, **origin.as_kwargs())
+    pending_rows = [row for row in list_pending(db, ledger_id) if row.id != confirmed_expense_id]
+    if not pending_rows:
+        return None
+    filter_key = (origin.return_filter or "all").strip().lower()
+    if filter_key in PENDING_FILTERS and filter_key != "all":
+        home = require_runtime_home_currency_code(db)
+        matched = [
+            row
+            for row in pending_rows
+            if matches_pending_filter(_expense_view(row, presentation_currency_code=home), filter_key)
+        ]
+        if not matched:
+            return None
+        target = matched[0]
+    else:
+        target = pending_rows[0]
+    return flow_href(f"/web/expenses/{target.id}/edit", ledger_id=ledger_id, **origin.as_kwargs())
+
+
 def render_expense_confirmation(request: Request, db: Session, *, options, ledger_id: str, expense_id: int,
     key: str, origin: ExpenseReturnContext, fragment: bool) -> Response:
     origin = replace(origin, return_to=origin.return_to or "pending", return_receipt_key="", return_receipt_expense_id="")
@@ -67,8 +118,13 @@ def render_expense_confirmation(request: Request, db: Session, *, options, ledge
             error, status = "暂时无法核对这次确认的原回执。请返回原任务核实，原账单和提交保持不变。", 404
     except AppError as exc:
         error, status = exc.message, exc.status_code
+    next_pending_href = (
+        _next_pending_confirmation_href(db, ledger_id=ledger_id, confirmed_expense_id=expense_id, origin=origin)
+        if receipt is not None
+        else None
+    )
     ctx = _base_ctx(request, db=db, options=options, selected_ledger_id=ledger_id, page_title="确认回执")
-    ctx.update(receipt=receipt, error=error,
+    ctx.update(receipt=receipt, error=error, next_pending_href=next_pending_href,
         task_return_href=return_href(ledger_id=ledger_id, default_path="/web/pending", **origin.as_kwargs()),
         task_return_label="返回原列表", confirmation_fragment=fragment,
         confirmation_detail_href=flow_href(f"/web/expenses/{expense_id}/edit", ledger_id=ledger_id,

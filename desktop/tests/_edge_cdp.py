@@ -218,9 +218,9 @@ class _WebSocket:
         return False
 
 
-def _wait_for_devtools(profile: Path, process: subprocess.Popen[bytes]) -> tuple[int, str]:
+def _wait_for_devtools(profile: Path, process: subprocess.Popen[bytes], *, timeout: float = 10.0) -> tuple[int, str]:
     active_port = profile / "DevToolsActivePort"
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             lines = active_port.read_text(encoding="ascii").splitlines()

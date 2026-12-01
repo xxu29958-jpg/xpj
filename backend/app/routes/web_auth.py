@@ -16,6 +16,7 @@ Android app tokens must never be accepted from ``__Host-session`` cookies.
 
 from __future__ import annotations
 
+import contextlib
 import secrets
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -103,16 +104,20 @@ def _clear_pairing_attempt_cookie(response: Response) -> None:
     )
 
 
-def _new_pairing_attempt_cookie() -> str:
-    return f"{uuid4()}.{secrets.token_urlsafe(32)}"
+def _new_pairing_attempt_cookie(claim_generation: int | None = None) -> str:
+    base = f"{uuid4()}.{secrets.token_urlsafe(32)}"
+    return f"{base}.{claim_generation}" if claim_generation is not None else base
 
 
-def _read_pairing_attempt(request: Request) -> tuple[str, str] | None:
+def _read_pairing_attempt_parts(request: Request) -> tuple[str, str, int | None] | None:
     raw = request.cookies.get(PAIRING_ATTEMPT_COOKIE_NAME, "").strip()
-    attempt_id, separator, attempt_secret = raw.partition(".")
-    if separator != "." or len(attempt_secret) != 43:
+    parts = raw.split(".")
+    if len(parts) not in {2, 3}:
         return None
-    if not all(char.isascii() and (char.isalnum() or char in "_-") for char in attempt_secret):
+    attempt_id, attempt_secret = parts[0], parts[1]
+    if len(attempt_secret) != 43 or not all(
+        char.isascii() and (char.isalnum() or char in "_-") for char in attempt_secret
+    ):
         return None
     try:
         canonical_id = str(UUID(attempt_id))
@@ -120,7 +125,30 @@ def _read_pairing_attempt(request: Request) -> tuple[str, str] | None:
         return None
     if canonical_id != attempt_id:
         return None
-    return canonical_id, attempt_secret
+    if len(parts) == 2:
+        return canonical_id, attempt_secret, None
+    if not (parts[2].isascii() and parts[2].isdigit()):
+        return None
+    return canonical_id, attempt_secret, int(parts[2])
+
+
+def _read_pairing_attempt(request: Request) -> tuple[str, str] | None:
+    parsed = _read_pairing_attempt_parts(request)
+    return (parsed[0], parsed[1]) if parsed is not None else None
+
+
+def _resolve_local_claim_generation(cookie_gen: int | None, form_gen: str) -> int | None:
+    cleaned = (form_gen or "").strip()
+    if cookie_gen is None or not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
+        return None
+    parsed_form = int(cleaned)
+    return parsed_form if cookie_gen == parsed_form else None
+
+
+def _live_claim_generation(db: Session) -> int | None:
+    with contextlib.suppress(AppError):
+        return preview_installation_web_identity(db).claim_generation
+    return None
 
 
 def read_session_token(request: Request) -> str | None:
@@ -132,13 +160,14 @@ def read_session_token(request: Request) -> str | None:
 def local_web_identity_form(
     request: Request,
     next: str | None = None,  # noqa: A002 - matches `?next=` convention
+    ledger_id: str | None = None,
     error: str | None = None,
     db: Session = Depends(get_db),
 ) -> HTMLResponse:
     """Show the installed Account and live ledger roles before enrollment."""
 
     require_owner_console_local(request)
-    preview = preview_installation_web_identity(db)
+    preview = preview_installation_web_identity(db, preferred_ledger_id=ledger_id)
     response = templates.TemplateResponse(
         request=request,
         name="auth/local.html",
@@ -159,8 +188,18 @@ def local_web_identity_form(
             "ui_theme": _read_ui_theme(request),
         },
     )
-    if _read_pairing_attempt(request) is None:
-        _set_pairing_attempt_cookie(response, _new_pairing_attempt_cookie())
+    existing_attempt = _read_pairing_attempt_parts(request)
+    if existing_attempt is None or (
+        existing_attempt[2] is not None and existing_attempt[2] != preview.claim_generation
+    ):
+        _set_pairing_attempt_cookie(
+            response, _new_pairing_attempt_cookie(preview.claim_generation)
+        )
+    elif existing_attempt[2] is None:
+        _set_pairing_attempt_cookie(
+            response,
+            f"{existing_attempt[0]}.{existing_attempt[1]}.{preview.claim_generation}",
+        )
     return response
 
 
@@ -169,13 +208,20 @@ def local_web_identity_submit(
     request: Request,
     ledger_id: str = Form(default=""),
     next: str = Form(default=""),  # noqa: A002 - matches `?next=` convention
+    expected_claim_generation: str = Form(default=""),
     db: Session = Depends(get_db),
 ) -> Response:
     require_owner_console_local(request)
-    attempt = _read_pairing_attempt(request)
+    attempt = _read_pairing_attempt_parts(request)
     if attempt is None:
-        redirect = _redirect_local(next=next, error="pairing_attempt_expired")
+        redirect = _redirect_local(next=next, error="pairing_attempt_expired", ledger_id=ledger_id)
         _clear_pairing_attempt_cookie(redirect)
+        return redirect
+    resolved_gen = _resolve_local_claim_generation(attempt[2], expected_claim_generation)
+    if resolved_gen is None:
+        redirect = _redirect_local(next=next, error="local_identity_target_changed", ledger_id=ledger_id)
+        if _live_claim_generation(db) is None:
+            _clear_pairing_attempt_cookie(redirect)
         return redirect
     try:
         result = connect_installation_web_identity(
@@ -183,15 +229,22 @@ def local_web_identity_submit(
             ledger_id=(ledger_id or "").strip(),
             pairing_attempt_id=attempt[0],
             pairing_attempt_secret=attempt[1],
+            expected_claim_generation=resolved_gen,
         )
     except AppError as exc:
-        redirect = _redirect_local(next=next, error=exc.error)
+        redirect = _redirect_local(
+            next=next,
+            error=exc.error,
+            ledger_id="" if exc.error == "local_identity_target_unavailable" else ledger_id,
+        )
         if exc.error in {
             "local_identity_target_changed",
             "pairing_attempt_expired",
             "pairing_attempt_closed",
         }:
-            _clear_pairing_attempt_cookie(redirect)
+            live_gen = _live_claim_generation(db)
+            if live_gen is None or resolved_gen == live_gen:
+                _clear_pairing_attempt_cookie(redirect)
         return redirect
     redirect = RedirectResponse(url=_safe_next_url(next) or "/web", status_code=303)
     set_session_cookie(redirect, result.session_token)
@@ -267,7 +320,9 @@ def web_ledger_switch(
 
     token = read_session_token(request)
     if token is None:
-        return _redirect_session_entry(request, db, next=next, error="invalid_token")
+        return _redirect_session_entry(
+            request, db, next=next, error="invalid_token", ledger_id=ledger_id
+        )
     try:
         principal = authenticate_web_session_principal(
             db,
@@ -284,7 +339,9 @@ def web_ledger_switch(
         )
     except AppError as exc:
         if exc.error == "invalid_token":
-            redirect = _redirect_session_entry(request, db, next=next, error="invalid_token")
+            redirect = _redirect_session_entry(
+                request, db, next=next, error="invalid_token", ledger_id=ledger_id
+            )
             clear_session_cookie(redirect)
             return redirect
         return _redirect_ledgers(next=next, error="ledger_target_unavailable")
@@ -431,12 +488,22 @@ def _redirect_login(*, next: str, error: str) -> RedirectResponse:  # noqa: A002
     return RedirectResponse(url=target, status_code=303)
 
 
-def _redirect_local(*, next: str, error: str) -> RedirectResponse:  # noqa: A002
+def _safe_ledger_hint(raw: str | None) -> str:
+    cleaned = (raw or "").strip()
+    if len(cleaned) > 64 or not all(ch.isalnum() or ch in "_-" for ch in cleaned):
+        return ""
+    return cleaned
+
+
+def _redirect_local(*, next: str, error: str, ledger_id: str = "") -> RedirectResponse:  # noqa: A002
     target = "/web/auth/local"
     params: dict[str, str] = {}
     safe_next = _safe_next_url(next)
+    safe_ledger = _safe_ledger_hint(ledger_id)
     if safe_next:
         params["next"] = safe_next
+    if safe_ledger:
+        params["ledger_id"] = safe_ledger
     if error:
         params["error"] = error
     if params:
@@ -463,9 +530,10 @@ def _redirect_session_entry(
     *,
     next: str,  # noqa: A002 - matches `?next=` convention
     error: str,
+    ledger_id: str = "",
 ) -> RedirectResponse:
     if is_loopback_request(request) and installation_web_identity_present(db):
-        return _redirect_local(next=next, error=error)
+        return _redirect_local(next=next, error=error, ledger_id=ledger_id)
     return _redirect_login(next=next, error=error)
 
 

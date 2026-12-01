@@ -90,7 +90,7 @@ class DebtAcceptedReadRoomTest {
 
     @Test fun missingDebtSurvivesRoomWriteFailureAndDatabaseReopenWhileOtherFactsRemainReadable() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
-        val name = "debt-missing-${java.util.UUID.randomUUID()}.db"
+        val name = "missing.db"
         var db = Room.databaseBuilder(app, AppDatabase::class.java, name).build()
         val settings = LocalSettingsStore(app)
         var key: String? = null

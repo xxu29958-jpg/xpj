@@ -154,6 +154,8 @@ def scan() -> list[tuple[str, str]]:
 # tail / static fallback-default / static catalog values.
 # Shrink this over time; do NOT add the data/domain layers.
 ALLOWLIST: dict[str, str] = {
+    r"android/app/src/main/java/com/ticketbox/ui/navigation/PairingQrLink.kt :: (?:[\s，；:：-]|地址|服务地址|设备|连接码|绑定码)*": "internal parser for labels in pasted connection information",
+    r"android/app/src/main/java/com/ticketbox/ui/navigation/PairingQrLink.kt :: (?:(?:设备)?(?:连接码|绑定码)\s*[:：]?\s*)?([0-9]{8}|[0-9]{4}[ \t-]+[0-9]{4})": "internal parser for a labelled or grouped pairing code",
     "android/app/src/main/java/com/ticketbox/ui/appearance/BackgroundCatalog.kt :: 自然": "static catalog: built-in background group name",
     "android/app/src/main/java/com/ticketbox/ui/appearance/BackgroundCatalog.kt :: 情绪": "static catalog: built-in background group name",
     "android/app/src/main/java/com/ticketbox/ui/appearance/BackgroundCatalog.kt :: 极简": "static catalog: built-in background group name",

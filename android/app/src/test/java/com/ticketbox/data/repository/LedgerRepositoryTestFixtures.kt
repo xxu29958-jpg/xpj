@@ -483,6 +483,28 @@ internal class LedgerFakeDao : ExpenseDao, com.ticketbox.data.local.ExpenseFactQ
         MutableStateFlow(emptyList())
     override suspend fun getConfirmedStreamOffsets(ledgerId: String): List<ExpenseOffsetStreamEntity> = emptyList()
     override suspend fun getConfirmed(ledgerId: String): List<ExpenseEntity> = map.values.filter { it.ledgerId == ledgerId }
+    override fun observeNextUnfilteredPendingId(ledgerId: String, confirmedId: Long) =
+        kotlinx.coroutines.flow.flow {
+            emit(
+                getPending(ledgerId)
+                    .sortedWith(compareByDescending<ExpenseEntity> { it.createdAt }.thenByDescending { it.serverId })
+                    .mapNotNull { it.serverId }
+                    .firstOrNull { it != confirmedId },
+            )
+        }
+
+    override fun observeBestPendingInChunk(
+        ledgerId: String,
+        confirmedId: Long,
+        batchChunk: List<Long>,
+    ) = kotlinx.coroutines.flow.flow {
+        val allowed = batchChunk.toSet()
+        val best = getPending(ledgerId)
+            .sortedWith(compareByDescending<ExpenseEntity> { it.createdAt }.thenByDescending { it.serverId })
+            .firstOrNull { it.serverId != null && it.serverId != confirmedId && it.serverId in allowed }
+        emit(best?.serverId?.let { com.ticketbox.data.local.PendingQueueCandidate(it, best.createdAt) })
+    }
+
     override suspend fun getPending(ledgerId: String): List<ExpenseEntity> =
         map.values.filter { it.ledgerId == ledgerId && it.status == "pending" }
     override suspend fun findByServerId(ledgerId: String, serverId: Long): ExpenseEntity? =
@@ -494,6 +516,8 @@ internal class LedgerFakeDao : ExpenseDao, com.ticketbox.data.local.ExpenseFactQ
             .mapNotNull { it.serverId }
     override suspend fun localRowIdForClientRef(ledgerId: String, clientRef: String): Long? =
         map.values.firstOrNull { it.ledgerId == ledgerId && it.clientRef == clientRef }?.id
+    override suspend fun findByClientRef(ledgerId: String, clientRef: String): ExpenseEntity? =
+        map.values.firstOrNull { it.ledgerId == ledgerId && it.clientRef == clientRef }
     override suspend fun deleteByLocalId(id: Long) { map.remove(id) }
     override suspend fun insert(expense: ExpenseEntity): Long {
         map[expense.id] = expense

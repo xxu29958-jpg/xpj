@@ -46,7 +46,11 @@ sealed class PendingSheet {
         val referenceThumbnail: ProtectedImage? = null,
         val keepBothConfirmed: Boolean = false,
     ) : PendingSheet()
-    object BulkConfirm : PendingSheet()
+    data class BulkConfirm(
+        val candidates: List<Expense>,
+        val missingAmountSkipCount: Int,
+        val duplicateSkipCount: Int,
+    ) : PendingSheet()
 }
 
 /**
@@ -149,6 +153,7 @@ class PendingViewModel(
     // retention window.
     private var undoTimerJob: Job? = null
     private var enrichmentObserver: PendingEnrichmentObserver? = null
+    internal val hasPausedEnrichment get() = enrichmentObserver?.pausedTaskIds?.isNotEmpty() == true
     private var uploadObservation: UploadIntentObservation? = null
     private val observedUploadReceipts = mutableSetOf<Long>()
     private val acknowledgedUploadReceipts = mutableSetOf<Long>()
@@ -274,6 +279,7 @@ class PendingViewModel(
         // Issued synchronously (not inside the launch) so call order always
         // matches sequence order even if the coroutine body runs later.
         val binding = uploadObservation?.access?.binding ?: return
+        val pausedTasks = enrichmentObserver?.pausedTaskIds.orEmpty()
         val sequence = ++refreshSequence
         val generation = requestGeneration
         viewModelScope.launch {
@@ -305,7 +311,7 @@ class PendingViewModel(
                     // 后台刷新可能改变 items / 经 reconcile 关闭已离开的快补 sheet，
                     // 「还剩 N 条」随之重算（sheet 没开则归 0）。
                     recomputeReviewRemaining()
-                    restorePendingEnrichment(expenses)
+                    restorePendingEnrichment(expenses, pausedTasks)
                     loadThumbnails(expenses, generation)
                 }
                 .onFailure { error ->
@@ -325,6 +331,7 @@ class PendingViewModel(
                     }
                     (previousIds - _uiState.value.items.map { it.id }.toSet()).forEach { updateEnrichmentExpense(it, isPending = false) }
                     recomputeReviewRemaining()
+                    if (pausedTasks.isNotEmpty()) enrichmentObserver?.retryPaused(pausedTasks)
                 }
         }
     }
@@ -439,13 +446,13 @@ class PendingViewModel(
         _uiState.update { it.copy(upload = observation.toPendingUploadUiState(acknowledgedUploadReceipts)) }
     }
 
-    private fun restorePendingEnrichment(expenses: List<Expense>) {
+    private fun restorePendingEnrichment(expenses: List<Expense>, pausedTasks: Set<String>) {
         val pendingIds = expenses.map { it.id }.toSet()
         val receipts = uploadObservation?.uploads.orEmpty()
             .filter { it.row.status == PendingMutationStatus.Done }
             .mapNotNull { it.receipt }
             .filter { it.expenseId in pendingIds }
-        enrichmentObserver()?.restore(receipts)
+        enrichmentObserver()?.restore(receipts, pausedTasks)
     }
 
     private fun enrichmentObserver(): PendingEnrichmentObserver? {

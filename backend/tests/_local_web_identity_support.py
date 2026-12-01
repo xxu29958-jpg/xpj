@@ -116,16 +116,19 @@ def _connect_local_session(
     ledger_id: str | None = None,
     next_url: str = "/web/pending",
 ) -> str:
-    _, csrf_token, cookie_header = _local_confirmation(
+    preview, csrf_token, cookie_header = _local_confirmation(
         installed_web,
         next_url=next_url,
     )
+    gen_match = re.search(r'name="expected_claim_generation" value="([^"]+)"', preview.text)
+    assert gen_match is not None, preview.text
     response = installed_web.browser.post(
         "/web/auth/local",
         data={
             "csrf_token": csrf_token,
             "ledger_id": ledger_id or installed_web.shared_ledger_id,
             "next": next_url,
+            "expected_claim_generation": gen_match.group(1),
         },
         headers={"Cookie": cookie_header, "Origin": "http://127.0.0.1:8000"},
         follow_redirects=False,

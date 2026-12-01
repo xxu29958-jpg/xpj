@@ -376,6 +376,8 @@ def test_owner_new_device_result_offers_qr_only_while_code_is_visible(local_clie
     code = re.search(r'data-pairing-code>([0-9]{8})</div>', created.text)
     assert code is not None
     assert created.text.count(code.group(1)) == 1
+    assert "data-copy-pairing-code" in created.text
+    assert 'data-copy-pairing-handoff="https://finance.example.test/web/auth/login#pairing="' in created.text
     assert 'data-qr-source="[data-pairing-code]"' in created.text
     assert 'data-qr-origin="https://finance.example.test"' in created.text
     assert "data-qr-output" not in local_client.get("/owner/pairing").text

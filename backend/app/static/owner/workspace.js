@@ -194,4 +194,28 @@
         maintenance.addEventListener("input", showCleanupConfirmation);
         showCleanupConfirmation();
     }
+
+    var copyButtons = Array.from(document.querySelectorAll("[data-copy-server-url], [data-copy-pairing-code], [data-copy-pairing-handoff]"));
+    var copyAttempt = 0;
+    copyButtons.forEach(function (button) {
+        button.dataset.idleLabel = button.textContent;
+        button.addEventListener("click", async function () {
+            var attempt = ++copyAttempt;
+            copyButtons.forEach(function (item) {
+                item.textContent = item === button ? "正在复制…" : (item.dataset.idleLabel || item.textContent);
+            });
+            try {
+                var value = button.dataset.copyServerUrl;
+                if (!value) {
+                    var code = document.querySelector("[data-pairing-code]").textContent.trim();
+                    if (!/^[0-9]{8}$/.test(code)) throw new Error("invalid_pairing_code");
+                    value = (button.dataset.copyPairingHandoff || "") + code;
+                }
+                await navigator.clipboard.writeText(value);
+                if (attempt === copyAttempt) button.textContent = "已复制";
+            } catch (_) {
+                if (attempt === copyAttempt) button.textContent = "请手动复制";
+            }
+        });
+    });
 })();

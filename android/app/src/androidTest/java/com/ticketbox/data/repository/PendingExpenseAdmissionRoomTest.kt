@@ -31,6 +31,7 @@ import com.ticketbox.ui.screens.pending.PendingReviewSheetHostActions
 import com.ticketbox.ui.theme.TicketboxTheme
 import com.ticketbox.viewmodel.ExpenseEditViewModel
 import com.ticketbox.viewmodel.PendingViewModel
+import com.ticketbox.viewmodel.openBulkConfirm
 import com.ticketbox.viewmodel.confirmReadyExpenses
 import com.ticketbox.viewmodel.openQuickCategory
 import com.ticketbox.viewmodel.saveQuickCategory
@@ -152,7 +153,7 @@ class PendingExpenseAdmissionRoomTest {
             val state by vm.uiState.collectAsState()
             PendingReviewSheetHost(
                 state = PendingReviewSheetHostState(state.activeSheet, state.categoryOptions,
-                    state.actionInProgressIds, 0, 0, 0, false, 0, 0, state.reviewRemaining, state.message?.asString(),
+                    state.actionInProgressIds, false, 0, 0, state.reviewRemaining, state.message?.asString(),
                     inputValues = state.reviewInputValues, inputReady = state.reviewInputReady, inputWriting = state.reviewInputWriting,
                     inputNeedsReview = state.reviewInputNeedsReview, inputError = state.reviewInputError?.asString(),
                     inputSaved = state.reviewTasks.isNotEmpty()),
@@ -246,7 +247,7 @@ class PendingExpenseAdmissionRoomTest {
         lateinit var vm: PendingViewModel
         compose.runOnIdle { vm = PendingViewModel(repository, fixture.uploadIntents, expenseReader = repository); pending = vm }
         compose.waitUntil(10_000) { vm.uiState.value.items.size == 2 && !vm.uiState.value.readOnly }
-        compose.runOnIdle { vm.confirmReadyExpenses() }
+        compose.runOnIdle { vm.openBulkConfirm(); vm.confirmReadyExpenses() }
         compose.waitUntil(10_000) { vm.uiState.value.bulkConfirm.total == 2 && !vm.uiState.value.bulkConfirm.running }
 
         val originals = fixture.stored()

@@ -34,7 +34,7 @@ class PendingQuickCategoryOptionsTest {
             TicketboxTheme(skin = AppSkin.Paper) {
                 PendingReviewSheetHost(
                     state = PendingReviewSheetHostState(PendingSheet.QuickCategory(uncategorized()),
-                        PendingUiState().categoryOptions, emptySet(), 0, 0, 0, false, 0, 0, 1, null,
+                        PendingUiState().categoryOptions, emptySet(), false, 0, 0, 1, null,
                         inputValues = input),
                     actions = PendingReviewSheetHostActions(onSaveQuickCategory = { _, value -> saved += value },
                         onSaveQuickMerchant = { _, _ -> }, onSaveAmountDraft = { _, _ -> },

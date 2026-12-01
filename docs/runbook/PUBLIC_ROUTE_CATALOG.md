@@ -435,6 +435,7 @@ Cloudflare ingress 只匹配 hostname/path；方法、鉴权、角色、账本�
 | GET | `/web/expenses/new` | 允许 | Web HttpOnly cookie；写操作 CSRF；角色与账本隔离 |
 | POST | `/web/expenses/new` | 允许 | Web HttpOnly cookie；写操作 CSRF；角色与账本隔离 |
 | GET | `/web/expenses/new/result` | 允许 | Web HttpOnly cookie；写操作 CSRF；角色与账本隔离 |
+| POST | `/web/expenses/new/result` | 允许 | Web HttpOnly cookie；写操作 CSRF；角色与账本隔离 |
 | POST | `/web/expenses/{expense_id}/confirm` | 允许 | Web HttpOnly cookie；写操作 CSRF；角色与账本隔离 |
 | GET | `/web/expenses/{expense_id}/confirmation/{command_key}` | 允许 | Web HttpOnly cookie；写操作 CSRF；角色与账本隔离 |
 | GET | `/web/expenses/{expense_id}/correct` | 允许 | Web HttpOnly cookie；写操作 CSRF；角色与账本隔离 |
