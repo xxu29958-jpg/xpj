@@ -87,7 +87,9 @@ WEB_ONLY_ROUTES: dict[str, str] = {
     "POST /web/currency-adoption/change": "Paired Desktop installation-owner default setting; shared ledgers and remote clients do not own this command",
     "POST /web/categories/uncategorized/bulk-set": "bulk classify uncategorized — no /api equivalent",
     "POST /web/review/bulk": "web-only pending bulk-review action",
-    "POST /web/import/confirm": "web-only preview→confirm step; the apply step has the /api pair",
+    "POST /web/import/confirm": (
+        "deprecated web-only compatibility submit; discards its payload and redirects to the server batch upload"
+    ),
     "POST /web/debts/{public_id}/split-agreement/preview": (
         "native form preview preserves input; uses the same read owner as GET /api/debts/{public_id}/split-agreement"
     ),
@@ -97,6 +99,10 @@ WEB_ONLY_ROUTES: dict[str, str] = {
     ),
     "POST /web/duplicates/{expense_id}/decision": (
         "native form explicitly reviews current records and preserves the local draft reference; renders only, no domain mutation"
+    ),
+    "POST /web/expenses/new/result": (
+        "web-only lost-response receipt verifier; reads the committed manual-create receipt "
+        "and checks its stored request fingerprint"
     ),
     "POST /web/auth/local": "installed loopback browser enrollment ceremony — no public API surface",
     "POST /web/auth/logout": "browser session teardown — web session is web-only",
@@ -193,6 +199,23 @@ _COMMAND_CONTRACTS: tuple[
         "/web/expenses/{expense_id}/undo",
         frozenset({"submit_expense_rejection"}),
         frozenset({"commit", "undo_reject_expense"}),
+    ),
+    (
+        "POST",
+        "/web/import/confirm",
+        frozenset(),
+        frozenset({"add", "apply_csv_import_batch", "commit", "delete", "execute", "flush"}),
+    ),
+    (
+        "POST",
+        "/web/expenses/new/result",
+        frozenset({
+            "read_manual_creation_receipt_and_fingerprint",
+            "matches_manual_request_fingerprint",
+        }),
+        frozenset({
+            "add", "commit", "create_manual_expense", "delete", "execute", "flush", "update_expense",
+        }),
     ),
 )
 
